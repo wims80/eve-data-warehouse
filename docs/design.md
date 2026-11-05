@@ -18,6 +18,8 @@ In scope:
 - Character, corporation and alliance history: identity plus employment and
   alliance membership events, for every entity the warehouse knows of.
 - Market price history, EVE Ref daily market history for all regions.
+- Market order books, EVE Ref's half-hourly snapshots of every public order
+  (added 2026-11-04, sections 2.5 and 7.4).
 - Self-updating on a schedule, manual runs of the same jobs, a registry that
   records every source object imported and every revision of it, including
   upstream backfills.
@@ -208,6 +210,36 @@ on 4 days; zKillboard's history lacks most of 2023-05-06 (1 against 17,240)
 and part of 2023-05-08. Neither source is complete alone, so the warehouse
 keeps both and merges them (section 7.1).
 
+### 2.5 EVE Ref market order snapshots
+
+Measured 2026-11-04 against live EVE Ref.
+
+- Listing: `market-orders/history/index.json` names one directory per year
+  (2021 to now), each year's `index.json` one directory per UTC day, and
+  each day's `index.json` the day's files with the usual `{name, size,
+  etag, last_modified, url}`. Years and days carry no metadata of their
+  own, so a day's files are known only by reading its index.
+- Files: `market-orders-<YYYY-MM-DD>_<HH-MM-SS>.v3.csv.bz2`, a full scrape
+  of ESI's region order books started at that UTC time, at :15 and :45 since
+  at least 2023 (48 a day); 2021 days have other times. History starts
+  2021-06-19 (14 files that day); 2023 lists 360 days, so whole days are
+  missing upstream.
+- Size: 2026-11-03 12:15 held 1,592,425 orders (61 regions, 19,568 types,
+  105,236 orders in player structures at 5,228 locations), 20.4 MB bz2, 221 MB
+  CSV, 22.6 MB ZSTD Parquet. A 2023 file is about 17.3 MB, 2021 about 17.1 MB.
+- Columns, read by name: `duration, is_buy_order, issued, location_id,
+  min_volume, order_id, price, range, system_id, type_id, volume_remain,
+  volume_total, http_last_modified, station_id, region_id,
+  constellation_id`. 2021 files add `universe_id` (`eve`) and order the
+  columns differently. `station_id` is empty for structure orders.
+- Between consecutive snapshots little changes: 12:15 to 12:45 on
+  2026-11-03, 1,983 orders appeared, 1,898 went and 9,016 changed price,
+  volume or issue time, 12,897 of 1.59M, 0.21 MB of Parquet.
+- Every snapshot is a new file; none is rewritten in place as far as
+  observed. There is no totals.json.
+- `market-orders-latest.v3.csv.bz2` at the top is a copy of the newest
+  snapshot and is ignored.
+
 ## 3. Architecture
 
 Three layers, dependencies point downward only.
@@ -319,6 +351,7 @@ data/
     killmail_zkb/source_date=2026-10-12/data.parquet  zKillboard metadata from the live feed
     LAYOUT                                             lake layout version (2)
     market_history/date=2026-10-01/data.parquet
+    market_orders/date=2026-11-04/data.parquet         order book plus changes (section 7.4)
     entities/characters.parquet, corporations.parquet, alliances.parquet,
              character_employment.parquet, corporation_alliance_history.parquet
   scratch/                          per-run extraction dirs, deleted after the run
@@ -326,7 +359,12 @@ data/
 
 - Raw archives are retained per content hash, every revision. They are the
   evidence and the regeneration source; the lake can always be rebuilt from
-  them with no network.
+  them with no network. The exception is `market_orders` (decided
+  2026-11-04): its snapshots are about 1 GB a day, so they are downloaded
+  to scratch, imported and deleted. The registry still records each
+  snapshot's sha256, size and etag, with an empty `raw_path`; the lake
+  partition holds every snapshot losslessly (section 7.4), and EVE Ref keeps
+  the files.
 - The lake is the delivery contract. Any process may read it at any time.
   The partition column is stored inside each file as well as in the
   directory name, so a single file is self-describing. DuckDB reads the
@@ -1023,12 +1061,73 @@ Export job (`evedw entities export`): `COPY` each table to
 `lake/entities/<table>.parquet.tmp`, fsync, replace. `evedw views` adds a
 view per exported file.
 
+### 7.4 Market orders
+
+Decided 2026-11-04. One table `market_orders` partitioned by `date`, the
+UTC day of the snapshot. A day partition holds the day's first imported
+snapshot in full (`change = 'book'`) and, for every later snapshot of the
+day, only what changed since the one before it: `new` (order not in the
+previous snapshot), `gone` (no longer listed; the row carries its last
+values) and `changed` (any column other than `http_last_modified`
+differs). Every snapshot of the day can be rebuilt from the partition: the
+book at time *t* is, per `order_id`, the last row with `snapshot_time <= t`,
+dropped when that row is `gone`. A `http_last_modified` that moved while
+nothing else did is not kept.
+
+Columns: `date, snapshot_time, change, order_id, type_id, region_id,
+constellation_id, system_id, station_id, location_id, is_buy_order, price,
+volume_remain, volume_total, min_volume, duration, issued, range,
+http_last_modified`. `snapshot_time` comes from the file name.
+`universe_id` (2021) is checked to be `eve` and dropped. An order listed
+twice in one snapshot keeps the row with the latest `http_last_modified`,
+and the importer logs how many it dropped.
+
+Coverage (decided 2026-11-04): every snapshot from
+`EVEDW_MARKET_ORDERS_FULL_FROM` (2026-11-04) on; before that one book a day,
+the earliest snapshot listed for the day, back to 2021-06-19. The other
+snapshots of those days are registered and marked `skipped`.
+
+Sync (`sync:market_orders`, hourly) reads the three listing levels:
+
+- Every year's index on every sync (six requests in 2026).
+- Day indexes: every day not listed yet, newest first, at most
+  `EVEDW_MARKET_ORDERS_SYNC_MAX` (200) a run; today and yesterday always;
+  and the `EVEDW_MARKET_ORDERS_RECHECK` (10) days listed longest ago, so
+  every past day is re-read in rotation (about eight days a pass at hourly
+  syncs). `--sweep` lists every day. Listing times are kept in registry
+  state `market_orders:listed`.
+- Day indexes are conditional GETs like every listing; files get no HEAD,
+  because a snapshot is never rewritten. The download still checks the
+  served etag and size against the day's index.
+- Objects of a listed day missing from its index go to `gone`; the lake
+  keeps their rows.
+
+Import takes pending snapshots day by day, newest day first and oldest
+snapshot first within a day, at most `EVEDW_MARKET_ORDERS_SYNC_MAX` a run.
+Each snapshot is merged into its day: the book before it and the book
+after it are rebuilt from the partition, the rows of its own time and of
+the next snapshot's time are recomputed, and the day is written to
+`data.parquet.tmp` and promoted with `os.replace`. A snapshot that arrives
+late, or one rewritten upstream, therefore slots in anywhere in the day.
+The partition's `evedw.snapshots` metadata lists each snapshot's object
+key and revision. `observed_count` is the number of orders in the
+snapshot.
+
+A parser change needs the snapshots again, because no raw file is kept:
+raising `parser_version` re-downloads every imported snapshot. Prefer a
+lake-to-lake migration.
+
+Size: about 22 MB a day for a book-only day, about 32 MB for a full day
+(book plus 47 change sets); the 2021-06-19 to 2026-11-03 backfill is about
+1,965 downloads, roughly 37 GB transferred and 43 GB of Parquet.
+
 ## 8. Jobs and scheduling
 
 | job | default interval | what it does |
 | --- | --- | --- |
 | `sync:killmails` | daily (every 6 h until 2026-10-30) | discover, fetch, import changed objects, newest first |
 | `sync:market_history` | every 6 h | same |
+| `sync:market_orders` | hourly (`EVEDW_SYNC_INTERVAL_MARKET_ORDERS`) | year and day listings, snapshots merged into their day, at most `EVEDW_MARKET_ORDERS_SYNC_MAX` a run (section 7.4) |
 | `sync:*` with sweep (not `killmails` since 2026-10-30, `EVEDW_SWEEP_KILLMAILS`) | a slice hourly (`EVEDW_SWEEP_CONTINUE`) during a pass, a pass weekly (`EVEDW_SWEEP_INTERVAL`) | same, and up to `EVEDW_SWEEP_SLICE` of header checks of old files, oldest first |
 | `entities:refresh` | continuous, paced by ESI policy | sweeps, change queue, active refresh, history crawl (section 7.3) |
 | `entities:seed` all | daily (`EVEDW_SEED_INTERVAL`) | import any listed backfill archive not yet seeded |
@@ -1375,7 +1474,12 @@ so the pacing is ours, and gentle:
 
 - Every `source_object` with a current revision has a readable Parquet
   partition whose row count equals the revision's `observed_count`.
-- Every current revision's raw file exists and its sha256 matches.
+- Every current revision's raw file exists and its sha256 matches; not for
+  `market_orders`, which keeps none (section 4).
+- `market_orders`: every imported snapshot's time is in its day partition,
+  and the book rebuilt at that time holds `observed_count` orders; a
+  partition snapshot no registry row accounts for is an issue. A snapshot
+  gone upstream still accounts for its rows and is listed as a note.
 - `observed_count` versus `expected_count` from a fresh totals.json;
   mismatches listed with the gap. Unless offline, each mismatched file gets
   one HEAD (decided 2026-10-24): when upstream serves another etag than the
@@ -1419,7 +1523,8 @@ Keys: `DATA_DIR`, `BIND`, `MIN_FREE_GB`, `ESI_CONTACT`, `ESI_DAILY_BUDGET`, `ESI
 `ZKILLBOARD_BASE_URL`, `ZKILLBOARD_SPACING`, `ZKILLBOARD_DOWNLOAD_SPACING`,
 `ZKILLBOARD_SYNC_MAX`, `SYNC_INTERVAL_ZKILLBOARD`, `ZKILLBOARD_LIVE`,
 `LIVE_FLUSH_INTERVAL`, `EVEKILL_BASE_URL`, `EVEKILL_SPACING`, `DISCOVER_INTERVAL`,
-`DISCOVER_FULL_PAGES`.
+`DISCOVER_FULL_PAGES`, `SYNC_INTERVAL_MARKET_ORDERS`, `MARKET_ORDERS_FULL_FROM`,
+`MARKET_ORDERS_SYNC_MAX`, `MARKET_ORDERS_RECHECK`.
 Intervals are seconds in the environment. Base URLs are overridable so tests
 can point at a local fixture server. `HEAD_DAYS` defaults to 30 (section 6).
 

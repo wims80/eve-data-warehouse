@@ -27,6 +27,7 @@ def test_default_jobs_skip_refresh_without_contact(settings: Settings) -> None:
     assert names == [
         "sync:killmails",
         "sync:market_history",
+        "sync:market_orders",
         "sync:zkillboard_killmails",
         "sync:zkillboard_killmails sweep",
         "sync:market_history sweep",
@@ -43,6 +44,9 @@ def test_default_jobs_skip_refresh_without_contact(settings: Settings) -> None:
     assert with_refresh["entities:refresh"].interval == settings.refresh_interval
     assert with_refresh["entities:seed"].params == {"snapshot": "all"}
     assert with_refresh["entities:seed"].interval == settings.seed_interval
+    orders = with_refresh["sync:market_orders"]
+    assert orders.interval == settings.sync_interval_market_orders
+    assert orders.params["max_objects"] == settings.market_orders_sync_max
 
 
 def test_seed_uses_last_matching_run(registry: Registry) -> None:

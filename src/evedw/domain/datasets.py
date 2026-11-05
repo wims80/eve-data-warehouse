@@ -8,7 +8,7 @@ re-import from the retained raw files.
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +37,9 @@ class Dataset:
     raw_gzipped: bool = False
     """Raw files are stored gzip-compressed by the warehouse; their sha256 is that of the
     file as served, so it is checked against the decompressed bytes."""
+    raw_retained: bool = True
+    """Raw files are kept under ``raw/``. ``market_orders`` keeps none (design §4): its
+    revisions record the sha256 with an empty ``raw_path``."""
 
     def unsupported_reason(self, object_key: str) -> str | None:
         name = object_key.rpartition("/")[2]
@@ -130,11 +133,42 @@ ZKILLBOARD_KILLMAILS = Dataset(
 """zKillboard's R2Z2 daily history (design §2.4): one ``history/raw/YYYYMMDD.json`` per UTC
 day, discovered from ``history/totals.json``."""
 
+MARKET_ORDERS = Dataset(
+    name="market_orders",
+    parser_version=1,
+    first_date=date(2021, 6, 19),
+    index_path="market-orders/history/{year}/index.json",
+    totals_path=None,
+    totals_key_format=None,
+    object_name_pattern=re.compile(
+        r"^market-orders-(?P<date>\d{4}-\d{2}-\d{2})_(?P<time>\d{2}-\d{2}-\d{2})\.v3\.csv\.bz2$"
+    ),
+    raw_retained=False,
+)
+"""EVE Ref's market order snapshots (design §2.5): the year index lists day directories,
+each day's ``index.json`` the day's snapshot files."""
+
+
+def snapshot_time(name: str) -> datetime | None:
+    """UTC start of the market order snapshot a file name describes, or None."""
+    match = MARKET_ORDERS.object_name_pattern.match(name)
+    if match is None:
+        return None
+    stamp = f"{match.group('date')} {match.group('time')}"
+    return datetime.strptime(stamp, "%Y-%m-%d %H-%M-%S").replace(tzinfo=UTC)
+
+
 DATASETS: dict[str, Dataset] = {
-    d.name: d for d in (KILLMAILS, MARKET_HISTORY, ENTITIES_BACKFILL, ZKILLBOARD_KILLMAILS)
+    d.name: d
+    for d in (KILLMAILS, MARKET_HISTORY, ENTITIES_BACKFILL, ZKILLBOARD_KILLMAILS, MARKET_ORDERS)
 }
 
-SYNC_DATASETS: tuple[str, ...] = ("killmails", "market_history", "zkillboard_killmails")
+SYNC_DATASETS: tuple[str, ...] = (
+    "killmails",
+    "market_history",
+    "zkillboard_killmails",
+    "market_orders",
+)
 """Datasets synced by ``sync:<name>``; the entity backfill is imported by ``entities:seed``."""
 
 

@@ -72,6 +72,7 @@ async def test_health_and_empty_listings(api: httpx.AsyncClient, settings: Setti
         "entities_backfill",
         "killmails",
         "market_history",
+        "market_orders",
         "zkillboard_killmails",
     ]
     assert datasets["entities"]["characters"] == 0

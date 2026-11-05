@@ -1,8 +1,8 @@
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 
-from evedw.domain.datasets import DATASETS, KILLMAILS, MARKET_HISTORY, get_dataset
+from evedw.domain.datasets import DATASETS, KILLMAILS, MARKET_HISTORY, get_dataset, snapshot_time
 
 
 def test_killmails_urls_and_dates() -> None:
@@ -41,4 +41,19 @@ def test_unknown_dataset() -> None:
         "market_history",
         "entities_backfill",
         "zkillboard_killmails",
+        "market_orders",
     }
+
+
+def test_market_order_snapshot_names() -> None:
+    orders = get_dataset("market_orders")
+    name = "market-orders-2026-11-03_12-15-06.v3.csv.bz2"
+    assert orders.logical_date(name) == date(2026, 11, 3)
+    assert snapshot_time(name) == datetime(2026, 11, 3, 12, 15, 6, tzinfo=UTC)
+    assert orders.object_key(2026, name) == f"2026/{name}"
+    assert not orders.raw_retained
+    assert orders.index_url("https://data.everef.net", 2026) == (
+        "https://data.everef.net/market-orders/history/2026/index.json"
+    )
+    assert snapshot_time("market-orders-latest.v3.csv.bz2") is None
+    assert orders.logical_date("market-orders-latest.v3.csv.bz2") is None

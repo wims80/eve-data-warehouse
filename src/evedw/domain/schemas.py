@@ -82,6 +82,34 @@ MARKET_HISTORY = pa.schema(
     ]
 )
 
+MARKET_ORDERS = pa.schema(
+    [
+        ("date", pa.date32()),
+        ("snapshot_time", TIMESTAMP),
+        ("change", pa.string()),
+        ("order_id", pa.int64()),
+        ("type_id", pa.int64()),
+        ("region_id", pa.int64()),
+        ("constellation_id", pa.int64()),
+        ("system_id", pa.int64()),
+        ("station_id", pa.int64()),
+        ("location_id", pa.int64()),
+        ("is_buy_order", pa.bool_()),
+        ("price", pa.float64()),
+        ("volume_remain", pa.int64()),
+        ("volume_total", pa.int64()),
+        ("min_volume", pa.int64()),
+        ("duration", pa.int64()),
+        ("issued", TIMESTAMP),
+        ("range", pa.string()),
+        ("http_last_modified", TIMESTAMP),
+    ]
+)
+"""A day's order book and its changes (design §7.4): ``change`` is ``book`` for the day's
+first snapshot, then ``new``, ``changed`` or ``gone`` per later snapshot."""
+
+ORDER_CHANGES: tuple[str, ...] = ("book", "new", "changed", "gone")
+
 # --- entities ---------------------------------------------------------------------------
 
 _OBSERVATION = [("observed_at", TIMESTAMP), ("source", pa.string())]
@@ -197,6 +225,7 @@ LAKE_TABLES: dict[str, pa.Schema] = {
     "attackers": ATTACKERS,
     "items": ITEMS,
     "market_history": MARKET_HISTORY,
+    "market_orders": MARKET_ORDERS,
     "killmail_zkb": KILLMAIL_ZKB,
 }
 """The tables consumers read."""
@@ -243,6 +272,7 @@ PARTITION_COLUMN: dict[str, str] = {
     "attackers": "source_date",
     "items": "source_date",
     "market_history": "date",
+    "market_orders": "date",
     "killmail_zkb": "source_date",
     **dict.fromkeys(SOURCE_TABLES, "source_date"),
 }

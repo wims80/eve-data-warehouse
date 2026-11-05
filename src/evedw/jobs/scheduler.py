@@ -79,6 +79,11 @@ def default_jobs(settings: Settings) -> list[ScheduledJob]:
             {"sweep": False, "offline": False},
         ),
         ScheduledJob(
+            "sync:market_orders",
+            settings.sync_interval_market_orders,
+            {"sweep": False, "offline": False, "max_objects": settings.market_orders_sync_max},
+        ),
+        ScheduledJob(
             "sync:zkillboard_killmails",
             settings.sync_interval_zkillboard,
             {"sweep": False, "offline": False, "max_objects": settings.zkillboard_sync_max},

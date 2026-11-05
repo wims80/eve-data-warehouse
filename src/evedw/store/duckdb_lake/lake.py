@@ -179,6 +179,22 @@ class ParquetLake:
             con.close()
         return result.cast(pa.schema([schema.field(c) for c in selected]))
 
+    def read_partition(
+        self, table: str, partition: str, *, columns: Collection[str] | None = None
+    ) -> pa.Table | None:
+        schema = ALL_LAKE_TABLES[table]
+        selected = list(columns) if columns else schema.names
+        unknown = [c for c in selected if c not in schema.names]
+        if unknown:
+            raise KeyError(f"{table}: unknown columns {unknown}")
+        path = self.partition_path(table, partition)
+        if not path.is_file():
+            return None
+        data = pq.read_table(path, columns=selected)
+        return data.replace_schema_metadata(None).cast(
+            pa.schema([schema.field(c) for c in selected])
+        )
+
     def killmail_day_counts(self, table: str) -> pa.Table:
         schema = pa.schema(
             [("day", pa.date32()), ("killmails", pa.int64()), ("distinct_ids", pa.int64())]

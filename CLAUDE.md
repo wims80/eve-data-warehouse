@@ -26,7 +26,9 @@ downward.
 - Registry updates that promote a revision happen in one transaction after
   the file replace succeeds.
 - Raw archives are never deleted or modified. Every revision is retained by
-  sha256.
+  sha256. The one exception is `market_orders` (design §4, decided
+  2026-11-04): its snapshots are imported from scratch and not kept; the
+  registry records their sha256 and the lake holds them losslessly.
 - Discovery diffs every year's index. Never assume only recent days change.
 - `parser_version` lives in `domain/datasets.py`. Bump it whenever a
   normaliser's output changes; this is what triggers re-import.

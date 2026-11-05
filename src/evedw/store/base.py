@@ -229,6 +229,13 @@ class Lake(Protocol):
         columns: Collection[str] | None = None,
     ) -> pa.Table: ...
 
+    def read_partition(
+        self, table: str, partition: str, *, columns: Collection[str] | None = None
+    ) -> pa.Table | None:
+        """One partition's rows in the table's schema, or ``None`` when it is not on disk.
+        Reads only that file, where ``read`` scans the whole table's footers."""
+        ...
+
     def view_sql(self) -> str:
         """DDL a consumer can run in its own DuckDB to get views over the lake."""
         ...

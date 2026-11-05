@@ -94,6 +94,25 @@ def test_read_ranges_and_columns(lake: ParquetLake) -> None:
         lake.read("market_history", columns=["nope"])
 
 
+def test_read_partition_reads_one_day(lake: ParquetLake) -> None:
+    name = partition_name("market_history", date(2026, 10, 2))
+    assert lake.read_partition("market_history", name) is None
+    for day, n in ((date(2026, 10, 1), 3), (date(2026, 10, 2), 2)):
+        lake.write_partition(
+            "market_history",
+            partition_name("market_history", day),
+            rows(day, n),
+            metadata={"k": "v"},
+        )
+    day = lake.read_partition("market_history", name)
+    assert day is not None and day.num_rows == 2
+    assert day.schema.equals(MARKET_HISTORY) and not day.schema.metadata
+    some = lake.read_partition("market_history", name, columns=["type_id"])
+    assert some is not None and some.column_names == ["type_id"]
+    with pytest.raises(KeyError, match="unknown columns"):
+        lake.read_partition("market_history", name, columns=["nope"])
+
+
 def test_view_sql_covers_populated_tables_only(lake: ParquetLake) -> None:
     empty = lake.view_sql()
     assert "CREATE OR REPLACE VIEW" not in empty

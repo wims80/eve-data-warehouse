@@ -4,7 +4,8 @@ Status: M0 to M5 complete (2026-10-07), M6 (entity coverage) complete
 (2026-10-09), M7 (gentler EVE Ref traffic) complete (2026-10-11), M8 (zKillboard
 as a second killmail source, one merged lake) complete (2026-10-12). Next M9
 (live killmails) complete (2026-10-13). M10 (entity discovery and manual
-add) complete (2026-10-16).
+add) complete (2026-10-16). M11 (market order snapshots) started
+2026-11-04.
 
 Milestones are ordered so that each one leaves a working, testable system.
 Do not start a milestone before the previous one's acceptance checks pass.
@@ -520,6 +521,34 @@ eve-kill listed; the same commands worked with the service stopped; eve-kill
 refused nothing. Open follow-up: a manual `entities add` waits for a refresh
 slice already running in the ESI lane (16 minutes in the test); the slice
 could end early when a manual job is queued.
+
+## M11. Market order snapshots
+
+Decided 2026-11-04 (design §2.5, §7.4): EVE Ref's half-hourly order book
+snapshots, every snapshot from `EVEDW_MARKET_ORDERS_FULL_FROM` (2026-11-04)
+on, one book a day back to 2021-06-19. Raw snapshots are not retained.
+
+Deliverables:
+
+- `MARKET_ORDERS` dataset with `raw_retained = False`; lake table
+  `market_orders` partitioned by `date`.
+- `EveRefClient.directory_index` for the nested year and day indexes.
+- `jobs/order_book.py`: the CSV reader for both column sets, the merge that
+  slots a snapshot into its day as book or changes, the per-snapshot counts.
+- `jobs/order_sync.py`: `sync:market_orders`, hourly, day indexes in slices
+  with a recheck rotation, at most 200 snapshots a run.
+- `verify`: no raw checks for the dataset; each imported snapshot's book
+  rebuilt from its day holds its `observed_count`.
+- `Lake.read_partition`; fixtures trimmed from the 2026-11-03 12:15 and 12:45
+  snapshots and the 2021 format.
+
+Acceptance: the backfill lists every day from 2021-06-19 and imports one
+book per day with no failures; from 2026-11-04 every listed snapshot is
+imported within an hour of being listed; a scheduled sync after the backfill
+sends only the year indexes, today's and yesterday's day indexes, the
+rotation and the new downloads; `verify` is clean for `market_orders`; the
+lake size per day matches design §7.4 within a factor of two; EVE Ref sends
+no 429 that the existing pace does not absorb.
 
 ## Consumers
 

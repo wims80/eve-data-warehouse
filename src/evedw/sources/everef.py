@@ -210,6 +210,18 @@ class IndexEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class DirectoryIndex:
+    """An ``index.json`` that lists subdirectories as well as files, as the market order
+    snapshots' year and day indexes do (design §2.5)."""
+
+    directories: list[tuple[str, str]]
+    """``(name, index_url)`` of each subdirectory."""
+    files: list[IndexEntry]
+    unchanged: bool
+    """The body is the one the previous fetch got (a 304, or the same 200)."""
+
+
+@dataclass(frozen=True, slots=True)
 class Download:
     path: Path
     sha256: str
@@ -391,6 +403,29 @@ class EveRefClient:
             return None
         text, unchanged = fetched
         return self._index_entries(json.loads(text), url), unchanged
+
+    def directory_index(self, url: str) -> DirectoryIndex | None:
+        """A nested ``index.json``: its subdirectories and files, or ``None`` on 404. A
+        conditional GET like every listing."""
+        fetched = self._listing(url)
+        if fetched is None:
+            return None
+        text, unchanged = fetched
+        payload: Any = json.loads(text)
+        if not isinstance(payload, dict):
+            raise ValueError(f"{url}: expected an object")
+        directories: list[tuple[str, str]] = []
+        for item in payload.get("directories") or []:  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            if not isinstance(item, dict):
+                continue
+            raw: dict[str, Any] = item  # pyright: ignore[reportUnknownVariableType]
+            name = raw.get("name")
+            if isinstance(name, str) and name:
+                index = raw.get("index_url")
+                default = f"{url.rsplit('/', 1)[0]}/{name}/index.json"
+                directories.append((name, index if isinstance(index, str) and index else default))
+        files = self._index_entries({"files": payload.get("files") or []}, url)  # pyright: ignore[reportUnknownMemberType]
+        return DirectoryIndex(directories=directories, files=files, unchanged=unchanged)
 
     def listing(self, dataset: Dataset) -> list[IndexEntry]:
         """Entries of a directory that has no per-year index. ``index.json`` is tried

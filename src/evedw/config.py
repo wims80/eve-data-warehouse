@@ -1,7 +1,7 @@
 """Application settings. Every key is overridable with an EVEDW_ environment variable."""
 
 import os
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 from pydantic import Field, field_validator
@@ -67,6 +67,13 @@ class Settings(BaseSettings):
     sync_interval_killmails: timedelta = Field(default=timedelta(days=1))
     """EVE Ref killmails are a cross-check of zKillboard's history since 2026-10-30 (§7.1)."""
     sync_interval_market: timedelta = Field(default=timedelta(hours=6))
+    sync_interval_market_orders: timedelta = Field(default=timedelta(hours=1))
+    market_orders_full_from: date = date(2026, 11, 4)
+    """Every market order snapshot from this day on; before it one book a day (§7.4)."""
+    market_orders_sync_max: int = 200
+    """Day indexes never read, and snapshots imported, per market order sync (§7.4)."""
+    market_orders_recheck: int = 10
+    """Past days whose market order index each sync reads again, in rotation (§7.4)."""
     sweep_interval: timedelta = Field(default=timedelta(days=7))
     """Time from the end of one complete header sweep to the start of the next."""
     sweep_killmails: bool = False
@@ -113,6 +120,7 @@ class Settings(BaseSettings):
     @field_validator(
         "sync_interval_killmails",
         "sync_interval_market",
+        "sync_interval_market_orders",
         "sync_interval_zkillboard",
         "sweep_interval",
         "sweep_slice",

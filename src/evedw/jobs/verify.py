@@ -6,11 +6,11 @@ import json
 import logging
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from evedw.config import Settings
-from evedw.domain.datasets import Dataset
+from evedw.domain.datasets import MARKET_ORDERS, Dataset, snapshot_time
 from evedw.domain.registry import DiscoveredObject, ObjectStatus, SourceObject, SourceRevision
 from evedw.domain.schemas import (
     DAILY_SOURCES,
@@ -20,6 +20,7 @@ from evedw.domain.schemas import (
     partition_name,
     source_table,
 )
+from evedw.jobs.order_book import snapshot_counts
 from evedw.jobs.runner import JobOutcome, RunContext
 from evedw.sources.everef import EveRefClient
 from evedw.store.base import Lake, Registry
@@ -160,7 +161,9 @@ def verify_dataset(
                         )
                     )
         raw = settings.data_dir / revision.raw_path
-        if not raw.is_file():
+        if not dataset.raw_retained:
+            pass
+        elif not raw.is_file():
             report.issues.append(
                 Issue(dataset.name, obj.object_key, "missing_raw", str(revision.raw_path))
             )
@@ -195,6 +198,10 @@ def verify_dataset(
                 mismatches.append((obj, revision, expected))
 
     _check_counts(report, dataset, mismatches, client)
+    if dataset.name == MARKET_ORDERS.name:
+        _check_order_days(
+            report, registry, lake, objects, whole=date_from is None and date_to is None
+        )
 
     if date_from is None and date_to is None:
         for table in tables:
@@ -205,6 +212,83 @@ def verify_dataset(
                         Issue(dataset.name, None, "orphan_partition", f"{table}/{name}")
                     )
     return report
+
+
+def _check_order_days(
+    report: VerifyReport,
+    registry: Registry,
+    lake: Lake,
+    objects: list[SourceObject],
+    *,
+    whole: bool,
+) -> None:
+    """Design §12: every imported snapshot's time is in its day partition and the book
+    rebuilt there holds its ``observed_count``; every snapshot time in a partition is one
+    an imported object accounts for."""
+    by_day: dict[date, dict[datetime, SourceObject]] = {}
+    for obj in objects:
+        at = snapshot_time(obj.object_key.rpartition("/")[2])
+        # A snapshot gone upstream keeps its rows (design §6), so it still accounts for them.
+        kept = obj.status in (ObjectStatus.IMPORTED, ObjectStatus.PROVISIONAL, ObjectStatus.GONE)
+        if kept and obj.current_revision is not None and obj.logical_date and at is not None:
+            by_day.setdefault(obj.logical_date, {})[at] = obj
+            if obj.status is ObjectStatus.GONE:
+                report.notes.append(
+                    Issue(
+                        MARKET_ORDERS.name,
+                        obj.object_key,
+                        "upstream_gone",
+                        f"{obj.object_key} is no longer listed; its rows stay in the lake",
+                    )
+                )
+    name = MARKET_ORDERS.name
+    for day, snapshots in sorted(by_day.items()):
+        partition = partition_name("market_orders", day)
+        rows = lake.read_partition("market_orders", partition, columns=["snapshot_time", "change"])
+        if rows is None:
+            report.issues.append(
+                Issue(name, None, "missing_partition", f"market_orders/{partition}")
+            )
+            continue
+        counts = snapshot_counts(rows)
+        for at, obj in sorted(snapshots.items()):
+            revision = registry.current_revision(name, obj.object_key)
+            expected = None if revision is None else revision.observed_count
+            if at not in counts:
+                report.issues.append(
+                    Issue(
+                        name,
+                        obj.object_key,
+                        "missing_snapshot",
+                        f"{at.isoformat()} not in {partition}",
+                    )
+                )
+            elif counts[at] != expected:
+                report.issues.append(
+                    Issue(
+                        name,
+                        obj.object_key,
+                        "row_count",
+                        f"book at {at.isoformat()} holds {counts[at]} orders, "
+                        f"registry says {expected}",
+                    )
+                )
+        for at in sorted(set(counts) - set(snapshots)):
+            report.issues.append(
+                Issue(
+                    name,
+                    None,
+                    "orphan_snapshot",
+                    f"{partition} has {at.isoformat()}, no imported object",
+                )
+            )
+    if whole:
+        for info in lake.partitions("market_orders"):
+            day = partition_date(info.partition)
+            if day is None or day not in by_day:
+                report.issues.append(
+                    Issue(name, None, "orphan_partition", f"market_orders/{info.partition}")
+                )
 
 
 def _check_counts(

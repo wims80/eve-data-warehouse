@@ -24,6 +24,7 @@ from evedw.jobs.focus import KINDS as FOCUS_KINDS
 from evedw.jobs.focus import FocusJob
 from evedw.jobs.importers import importer_for
 from evedw.jobs.killmail_merge import MergeJob
+from evedw.jobs.order_sync import OrderSyncJob
 from evedw.jobs.refresh import RefreshJob
 from evedw.jobs.runner import JobFn, JobOutcome, JobRunner, RunContext, WriterLock
 from evedw.jobs.sync import SyncJob
@@ -275,7 +276,26 @@ class JobCatalog:
 
     @contextmanager
     def _build(self, name: str, params: Mapping[str, Any]) -> Generator[JobFn]:
-        if name in SYNC_JOBS:
+        if name == "sync:market_orders":
+            client = self._everef()
+            try:
+                yield OrderSyncJob(
+                    client=client,
+                    lake=self.lake,
+                    full_from=self.settings.market_orders_full_from,
+                    date_from=params["from"],
+                    date_to=params["to"],
+                    force=params["force"],
+                    sweep=params["sweep"],
+                    offline=params["offline"],
+                    # Unbounded, one run would be the whole backfill and hold the archive
+                    # lane for hours; a manual run takes the scheduled slice size too.
+                    max_objects=params["max_objects"] or self.settings.market_orders_sync_max,
+                    recheck=self.settings.market_orders_recheck,
+                )
+            finally:
+                client.close()
+        elif name in SYNC_JOBS:
             dataset = get_dataset(name.removeprefix("sync:"))
             client = self._client_for(dataset)
             try:
