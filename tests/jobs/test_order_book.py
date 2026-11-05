@@ -10,6 +10,7 @@ import pytest
 
 from evedw.domain.schemas import MARKET_ORDERS
 from evedw.jobs.order_book import (
+    EmptySnapshotError,
     Snapshot,
     SnapshotContentError,
     book_at,
@@ -146,3 +147,17 @@ def test_a_late_snapshot_slots_in_and_a_rewrite_replaces_its_rows(
 
 def test_counts_of_an_empty_day() -> None:
     assert snapshot_counts(EMPTY) == {}
+
+
+def test_an_empty_file_or_header_only_is_an_empty_snapshot(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.csv"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(EmptySnapshotError, match="no content"):
+        read_snapshot_csv(empty, T1)
+    text = bz2.decompress(
+        (ORDERS / "market-orders-2026-11-03_12-15-06.v3.csv.bz2").read_bytes()
+    ).decode()
+    header_only = tmp_path / "header.csv"
+    header_only.write_text(text.splitlines()[0] + "\n", encoding="utf-8")
+    with pytest.raises(EmptySnapshotError, match="no orders"):
+        read_snapshot_csv(header_only, T1)

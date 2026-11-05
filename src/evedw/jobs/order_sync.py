@@ -26,7 +26,12 @@ from evedw.domain.registry import (
 )
 from evedw.domain.schemas import MARKET_ORDERS as SCHEMA
 from evedw.domain.schemas import partition_name
-from evedw.jobs.order_book import Snapshot, merge_snapshot, read_snapshot_csv
+from evedw.jobs.order_book import (
+    EmptySnapshotError,
+    Snapshot,
+    merge_snapshot,
+    read_snapshot_csv,
+)
 from evedw.jobs.runner import JobCancelled, JobOutcome, RunContext
 from evedw.jobs.sync import SyncError, ensure_free_space
 from evedw.logs import log_context
@@ -42,7 +47,12 @@ LISTED_KEY = "market_orders:listed"
 SNAPSHOTS_META = "evedw.snapshots"
 """Partition metadata: JSON object of the day's snapshot object keys and their revisions."""
 EMPTY = SCHEMA.empty_table()
+EMPTY_UPSTREAM = "empty upstream: a scrape with no orders, not imported (design §7.4)"
 DAILY_BOOK = "daily book only: before EVEDW_MARKET_ORDERS_FULL_FROM (design §7.4)"
+
+
+def _found_empty(obj: SourceObject) -> bool:
+    return obj.status is ObjectStatus.SKIPPED and (obj.last_error or "").startswith(EMPTY_UPSTREAM)
 
 
 def load_listed(registry: Registry) -> dict[date, datetime]:
@@ -189,7 +199,7 @@ class OrderSyncJob:
                 registry.mark(MARKET_ORDERS.name, obj.object_key, ObjectStatus.GONE)
                 gone += 1
         if day < self.full_from and seen:
-            self._daily_book(registry, day, min(seen))
+            self._daily_book(registry, day)
         if summary.new or summary.changed or gone:
             log.info(
                 "%s: %d snapshots listed, %d new, %d changed, %d gone",
@@ -201,9 +211,21 @@ class OrderSyncJob:
             )
         return True
 
-    def _daily_book(self, registry: Registry, day: date, earliest: str) -> None:
-        """Before ``full_from`` only the day's earliest snapshot is imported."""
-        for obj in registry.objects(dataset=MARKET_ORDERS.name, date_from=day, date_to=day):
+    def _daily_book(self, registry: Registry, day: date) -> None:
+        """Before ``full_from`` only the day's earliest snapshot is imported, passing over
+        snapshots found empty and ones no longer listed."""
+        objects = registry.objects(dataset=MARKET_ORDERS.name, date_from=day, date_to=day)
+        candidates = [
+            o.object_key
+            for o in objects
+            if o.status is not ObjectStatus.GONE and not _found_empty(o)
+        ]
+        if not candidates:
+            return
+        earliest = min(candidates)
+        for obj in objects:
+            if obj.status is ObjectStatus.GONE or _found_empty(obj):
+                continue
             if obj.object_key == earliest:
                 if obj.status is ObjectStatus.SKIPPED:
                     registry.mark(MARKET_ORDERS.name, obj.object_key, ObjectStatus.CHANGED)
@@ -267,7 +289,10 @@ class OrderSyncJob:
                 ctx.check_cancelled()
                 with log_context(object_key=obj.object_key):
                     try:
-                        rows += self._import(ctx, obj, scratch)
+                        orders = self._import(ctx, obj, scratch)
+                        if orders is None:
+                            continue
+                        rows += orders
                         imported += 1
                     except (KeyboardInterrupt, JobCancelled):
                         raise
@@ -288,8 +313,9 @@ class OrderSyncJob:
             )
         return JobOutcome(objects_changed=imported, rows_written=rows)
 
-    def _import(self, ctx: RunContext, obj: SourceObject, scratch: Path) -> int:
-        """Download one snapshot, merge it into its day and promote it; returns its orders."""
+    def _import(self, ctx: RunContext, obj: SourceObject, scratch: Path) -> int | None:
+        """Download one snapshot, merge it into its day and promote it; returns its orders,
+        or None for an empty file, which is skipped."""
         registry = ctx.registry
         name = obj.object_key.rpartition("/")[2]
         at = snapshot_time(name)
@@ -325,6 +351,20 @@ class OrderSyncJob:
                 decompress_bz2(download.path, csv_path)
                 download.path.unlink()
                 snapshot = read_snapshot_csv(csv_path, at)
+            except EmptySnapshotError as exc:
+                registry.set_revision_status(
+                    MARKET_ORDERS.name, obj.object_key, revision.revision, RevisionStatus.FAILED
+                )
+                registry.mark(
+                    MARKET_ORDERS.name,
+                    obj.object_key,
+                    ObjectStatus.SKIPPED,
+                    error=f"{EMPTY_UPSTREAM}; {download.size} bytes",
+                )
+                log.warning("empty snapshot upstream (%d bytes), skipped: %s", download.size, exc)
+                if obj.logical_date < self.full_from:
+                    self._daily_book(registry, obj.logical_date)
+                return None
             finally:
                 download.path.unlink(missing_ok=True)
                 csv_path.unlink(missing_ok=True)

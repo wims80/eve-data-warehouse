@@ -237,6 +237,8 @@ Measured 2026-11-04 against live EVE Ref.
   volume or issue time, 12,897 of 1.59M, 0.21 MB of Parquet.
 - Every snapshot is a new file; none is rewritten in place as far as
   observed. There is no totals.json.
+- Some files are empty: `market-orders-2026-02-19_00-15-07` is a 37-byte bz2
+  of no bytes (found 2026-11-05), a scrape that produced nothing.
 - `market-orders-latest.v3.csv.bz2` at the top is a copy of the newest
   snapshot and is ignored.
 
@@ -1086,6 +1088,13 @@ Coverage (decided 2026-11-04): every snapshot from
 `EVEDW_MARKET_ORDERS_FULL_FROM` (2026-11-04) on; before that one book a day,
 the earliest snapshot listed for the day, back to 2021-06-19. The other
 snapshots of those days are registered and marked `skipped`.
+
+A file with no orders (empty, or a header only) is a failed scrape, not an
+empty market (decided 2026-11-05): it is marked `skipped` with the reason
+"empty upstream", its revision `failed`, and never becomes a book. On a
+book-only day the next listed snapshot becomes the book; in a full day the
+following snapshot is diffed against the one before the empty file. An
+upstream rewrite of the file makes it a candidate again.
 
 Sync (`sync:market_orders`, hourly) reads the three listing levels:
 

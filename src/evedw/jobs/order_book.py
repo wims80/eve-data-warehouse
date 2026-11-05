@@ -66,6 +66,11 @@ class SnapshotContentError(ValueError):
     """The snapshot's content does not fit the format of design §2.5."""
 
 
+class EmptySnapshotError(SnapshotContentError):
+    """The file holds no orders: a scrape that produced nothing (2026-02-19 00:15 is a
+    37-byte bz2 of no bytes). Not a market with no orders, so it is not imported."""
+
+
 @dataclass(frozen=True, slots=True)
 class Snapshot:
     at: datetime
@@ -78,7 +83,10 @@ class Snapshot:
 
 def read_snapshot_csv(path: Path, at: datetime) -> Snapshot:
     with path.open(encoding="utf-8") as fh:
-        header = fh.readline().strip().split(",")
+        first = fh.readline()
+    if not first.strip():
+        raise EmptySnapshotError(f"{path.name}: no content")
+    header = first.strip().split(",")
     columns = frozenset(header)
     if len(columns) != len(header) or columns not in (frozenset(CSV_TYPES), UNIVERSE_COLUMNS):
         raise SnapshotContentError(f"{path.name}: unexpected CSV header {header}")
@@ -118,6 +126,8 @@ ORDER BY order_id
         ).to_arrow_table()
     finally:
         con.close()
+    if orders.num_rows == 0:
+        raise EmptySnapshotError(f"{path.name}: a header and no orders")
     if orders.column("order_id").null_count:
         raise SnapshotContentError(f"{path.name}: orders without an order_id")
     return Snapshot(at=at, orders=orders, duplicates=total - orders.num_rows)

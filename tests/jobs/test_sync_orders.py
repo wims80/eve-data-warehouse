@@ -1,5 +1,6 @@
 """End-to-end ``sync:market_orders`` against a fake EVE Ref (design §7.4)."""
 
+import bz2
 import json
 from collections import Counter
 from collections.abc import Iterator
@@ -237,3 +238,38 @@ def test_a_vanished_snapshot_is_gone_and_its_rows_stay(env: Env) -> None:
 def test_offline_is_refused(env: Env) -> None:
     with pytest.raises(Exception, match="no raw files"):
         env.sync(offline=True)
+
+
+EMPTY_FILE = bz2.compress(b"")
+
+
+def test_an_empty_earliest_snapshot_hands_the_book_to_the_next(env: Env) -> None:
+    env.fake.put(OLD, "00-15-06", EMPTY_FILE)
+    env.fake.put(OLD, "00-45-06", A)
+    env.fake.put(OLD, "01-15-06", B)
+    run = env.sync()
+    assert run.status is RunStatus.SUCCEEDED and run.objects_changed == 0
+    assert env.status(OLD, "00-15-06") is ObjectStatus.SKIPPED
+    assert env.status(OLD, "00-45-06") is ObjectStatus.CHANGED
+    assert env.status(OLD, "01-15-06") is ObjectStatus.SKIPPED
+
+    run = env.sync(sweep=True)
+    assert run.status is RunStatus.SUCCEEDED and run.objects_changed == 1
+    assert env.counts(OLD) == {at(OLD, "00-45-06"): 41}
+    # Listing the day again keeps the empty file skipped and the book in place.
+    env.sync(sweep=True)
+    assert env.status(OLD, "00-15-06") is ObjectStatus.SKIPPED
+    assert env.status(OLD, "00-45-06") is ObjectStatus.IMPORTED
+    report = env.verify()
+    assert report.ok, report.to_text()
+
+
+def test_an_empty_snapshot_inside_a_full_day_is_passed_over(env: Env) -> None:
+    env.fake.put(FULL, "00-15-06", A)
+    env.fake.put(FULL, "00-45-06", EMPTY_FILE)
+    env.fake.put(FULL, "01-15-06", B)
+    run = env.sync()
+    assert run.status is RunStatus.SUCCEEDED and run.objects_changed == 2
+    assert env.status(FULL, "00-45-06") is ObjectStatus.SKIPPED
+    assert env.counts(FULL) == {at(FULL, "00-15-06"): 41, at(FULL, "01-15-06"): 41}
+    assert env.verify().ok
