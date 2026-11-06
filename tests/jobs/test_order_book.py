@@ -82,7 +82,7 @@ def test_reads_the_2021_format_with_universe_id(tmp_path: Path) -> None:
     )
 
 
-def test_rejects_an_unknown_header_and_another_universe(tmp_path: Path) -> None:
+def test_rejects_an_unknown_header_and_reads_any_universe(tmp_path: Path) -> None:
     odd = tmp_path / "odd.csv"
     odd.write_text("order_id,price\n1,2.0\n", encoding="utf-8")
     with pytest.raises(SnapshotContentError, match="unexpected CSV header"):
@@ -90,10 +90,9 @@ def test_rejects_an_unknown_header_and_another_universe(tmp_path: Path) -> None:
     old = bz2.decompress(
         (ORDERS / "market-orders-2021-06-19_16-50-12.v3.csv.bz2").read_bytes()
     ).decode()
-    other = tmp_path / "serenity.csv"
-    other.write_text(old.replace(",eve\n", ",serenity\n", 1), encoding="utf-8")
-    with pytest.raises(SnapshotContentError, match="universe_id"):
-        read_snapshot_csv(other, T1)
+    other = tmp_path / "wormhole.csv"
+    other.write_text(old.replace(",eve\n", ",wormhole\n", 1), encoding="utf-8")
+    assert read_snapshot_csv(other, T1).orders.num_rows == 2
 
 
 def test_an_order_listed_twice_keeps_the_latest_row(tmp_path: Path) -> None:

@@ -38,7 +38,9 @@ CSV_TYPES = {
 }
 
 UNIVERSE_COLUMNS = frozenset(CSV_TYPES) | {"universe_id"}
-"""2021 snapshots add ``universe_id`` (always ``eve``) and order the columns differently, so
+"""Snapshots up to at least 2023-05 add ``universe_id``, the kind of space of the order's
+region (``eve``, ``wormhole`` for Thera and other wormhole regions), and order the
+columns differently, so
 columns are always read by name."""
 
 ORDER_FIELDS: tuple[str, ...] = (
@@ -102,12 +104,16 @@ def read_snapshot_csv(path: Path, at: datetime) -> Snapshot:
             [str(path)],
         )
         if "universe_id" in columns:
+            # Derived from the region, so dropping it loses nothing (design §7.4).
             others = con.execute(
-                "SELECT DISTINCT universe_id FROM raw WHERE universe_id IS DISTINCT FROM 'eve'"
+                "SELECT universe_id, count(*) FROM raw WHERE universe_id IS DISTINCT FROM 'eve' "
+                "GROUP BY 1 ORDER BY 1"
             ).fetchall()
             if others:
-                raise SnapshotContentError(
-                    f"{path.name}: universe_id {sorted(str(r[0]) for r in others)}, expected eve"
+                log.info(
+                    "%s: universe_id other than eve: %s",
+                    path.name,
+                    ", ".join(f"{r[0]} {r[1]}" for r in others),
                 )
         total = _count(con, "SELECT count(*) FROM raw")
         orders = con.execute(

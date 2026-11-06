@@ -230,7 +230,8 @@ Measured 2026-11-04 against live EVE Ref.
 - Columns, read by name: `duration, is_buy_order, issued, location_id,
   min_volume, order_id, price, range, system_id, type_id, volume_remain,
   volume_total, http_last_modified, station_id, region_id,
-  constellation_id`. 2021 files add `universe_id` (`eve`) and order the
+  constellation_id`. Files up to at least 2023-05 add `universe_id` (`eve`,
+  or `wormhole` for wormhole regions such as Thera) and order the
   columns differently. `station_id` is empty for structure orders.
 - Between consecutive snapshots little changes: 12:15 to 12:45 on
   2026-11-03, 1,983 orders appeared, 1,898 went and 9,016 changed price,
@@ -1080,7 +1081,9 @@ Columns: `date, snapshot_time, change, order_id, type_id, region_id,
 constellation_id, system_id, station_id, location_id, is_buy_order, price,
 volume_remain, volume_total, min_volume, duration, issued, range,
 http_last_modified`. `snapshot_time` comes from the file name.
-`universe_id` (2021) is checked to be `eve` and dropped. An order listed
+`universe_id` (up to at least 2023-05) follows from the region and is
+dropped; until 2026-11-06 anything but `eve` was rejected, which failed
+the 2023-05 books with Thera orders. An order listed
 twice in one snapshot keeps the row with the latest `http_last_modified`,
 and the importer logs how many it dropped.
 
