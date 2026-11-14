@@ -511,21 +511,34 @@ class RefreshJob:
     # -- 2 and 3. affiliation ------------------------------------------------------------
 
     def affiliate_recent(self, registry: Registry, character_ids: list[int]) -> None:
+        """Once a day, the affiliations of the characters on recent killmails. A pass
+        keeps a cursor after every batch, so a pass an ESI failure interrupted resumes
+        next slice instead of sending its finished batches again."""
         state = _load(registry, RECENT_STATE)
         now = self.now()
         last = _timestamp(state.get("last_at"))
         if last is not None and now < last + timedelta(days=1):
             return
+        cursor = state.get("cursor")
+        remaining = [i for i in character_ids if cursor is None or i > int(cursor)]
         batches = [
-            character_ids[i : i + AFFILIATION_BATCH]
-            for i in range(0, len(character_ids), AFFILIATION_BATCH)
+            remaining[i : i + AFFILIATION_BATCH]
+            for i in range(0, len(remaining), AFFILIATION_BATCH)
         ]
         if batches:
             # All or nothing, with room for a few batch splits; otherwise next slice.
             self._need(len(batches) + 20)
         for batch in batches:
-            results = self._affiliate(batch)
+            try:
+                results = self._affiliate(batch)
+            except EsiTransientError as exc:
+                # Like the alliance sweep: the rest of the slice goes on (design §7.3).
+                log.warning("recent affiliations: %s; resuming next slice", exc)
+                self._error()
+                return
             self._apply_affiliations(registry, results)
+            state["cursor"] = batch[-1]
+            _save(registry, RECENT_STATE, state, self.now())
         _save(
             registry,
             RECENT_STATE,
@@ -590,7 +603,14 @@ class RefreshJob:
                 )
                 return
             changes_before = self._report.changes
-            self._apply_affiliations(registry, self._affiliate(batch))
+            try:
+                results = self._affiliate(batch)
+            except EsiTransientError as exc:
+                # The cursor was saved after the last batch; the next slice resumes there.
+                log.warning("affiliation cycle: %s; resuming next slice", exc)
+                self._error()
+                return
+            self._apply_affiliations(registry, results)
             changed = self._report.changes - changes_before
             state["cursor"] = batch[-1]
             if doomheim:

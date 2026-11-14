@@ -898,6 +898,17 @@ the registry's `sweep_state`, so a restart resumes where the slice stopped.
    `EVEDW_ESI_REFRESH_INTERVAL` are queued as active.
 2. Affiliation, recent: once a day the characters on killmails of the last
    `EVEDW_ESI_RECENT_DAYS` days, 1,000 per `POST /characters/affiliation`.
+   The pass keeps a cursor after every batch, so an interrupted pass
+   resumes; characters added to the window below the cursor meanwhile wait
+   for the next day's pass.
+
+   Steps 1 to 3 treat a request ESI keeps failing (5xx or timeout after
+   every retry) alike (decided 2026-11-15): the error is counted, the step
+   saves where it was and stops, and the slice goes on to the queueing and
+   the drain; the next slice resumes the step. Until then only the alliance
+   sweep did; on 2026-11-05, during a three-hour 504 storm, an affiliation
+   batch that gave up failed the whole run, so for hours no slice reached
+   the drain and every retry sent the recent pass's batches from the start.
 3. Affiliation cycle: every live character in id order, 1,000 per request,
    one pass per `EVEDW_AFFILIATION_CYCLE` (weekly), about 18,000 requests
    swept as fast as the budget allows, then idle until the next cycle.

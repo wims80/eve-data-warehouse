@@ -18,7 +18,13 @@ from evedw.domain.schemas import (
     MERGED_KILLMAILS,
 )
 from evedw.jobs.focus import FocusJob
-from evedw.jobs.refresh import CRAWL_STATE, CYCLE_STATE, RefreshJob, ids_from_killmails
+from evedw.jobs.refresh import (
+    CRAWL_STATE,
+    CYCLE_STATE,
+    RECENT_STATE,
+    RefreshJob,
+    ids_from_killmails,
+)
 from evedw.jobs.runner import JobRunner
 from evedw.sources.esi import EsiClient, EsiStoppedError
 from evedw.store.base import EntityStore, Registry
@@ -532,6 +538,70 @@ def test_affiliation_of_unknown_and_revived_characters(
     assert queue(env.registry) == {("character", 1): CHANGE, ("character", 2): CHANGE}
     refresh.affiliate_recent(env.registry, [1, 2])  # once a day
     assert fake.hits["POST /characters/affiliation"] == 1
+
+
+def failing_affiliations(fake: FakeEsi, *, fail: set[int]) -> list[list[int]]:
+    """``POST /characters/affiliation`` answering 504 to any batch with an id in ``fail``,
+    everyone in corporation 98000001 otherwise. Returns the batches it saw."""
+    seen: list[list[int]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        ids: list[int] = json.loads(request.content)
+        seen.append(ids)
+        if fail & set(ids):
+            return httpx.Response(504, json={"error": "Timeout contacting tranquility"})
+        return httpx.Response(
+            200, json=[{"character_id": i, "corporation_id": 98000001} for i in ids]
+        )
+
+    fake.handlers["/characters/affiliation"] = handle
+    return seen
+
+
+def test_a_504_storm_on_affiliations_ends_the_step_not_the_run(
+    env: SyncEnv, entities: EntityStore, esi: tuple[FakeEsi, FakeClock, EsiClient]
+) -> None:
+    fake, _, client = esi
+    serve_entities(fake)
+    fake.put("/alliances", [])
+    write_killmails(env, TODAY - timedelta(days=1))
+    seed_corporations(entities, {"corporation_id": 98000001})
+    seed_characters(entities, {"character_id": 90000059}, {"character_id": 90000089})
+    failing_affiliations(fake, fail={90000059, 90000089})
+    env.registry.refresh_push(
+        [RefreshEntry("alliance", 99000001, priority=CHANGE, next_due_at=TODAY_AT)]
+    )
+    result = run(env, job(client, entities, env))
+    # Both affiliation steps gave up on their batch; the drain still ran.
+    assert result.status is RunStatus.SUCCEEDED
+    assert queue(env.registry)[("alliance", 99000001)] == IDLE
+    cycle = json.loads(env.registry.state_get(CYCLE_STATE) or "{}")
+    assert cycle["cursor"] is None and not cycle.get("finished_at")
+    assert "last_at" not in json.loads(env.registry.state_get(RECENT_STATE) or "{}")
+
+
+def test_an_interrupted_recent_pass_resumes_after_its_last_batch(
+    env: SyncEnv,
+    entities: EntityStore,
+    esi: tuple[FakeEsi, FakeClock, EsiClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, _, client = esi
+    monkeypatch.setattr(refresh_module, "AFFILIATION_BATCH", 2)
+    seed_corporations(entities, {"corporation_id": 98000001})
+    fail = {3}
+    seen = failing_affiliations(fake, fail=fail)
+    refresh = job(client, entities, env)
+    refresh.affiliate_recent(env.registry, [1, 2, 3, 4, 5])
+    state = json.loads(env.registry.state_get(RECENT_STATE) or "{}")
+    assert state["cursor"] == 2 and "last_at" not in state
+    first = len(seen)
+
+    fail.clear()
+    refresh.affiliate_recent(env.registry, [1, 2, 3, 4, 5])
+    assert seen[first:] == [[3, 4], [5]]  # the finished batch is not sent again
+    state = json.loads(env.registry.state_get(RECENT_STATE) or "{}")
+    assert "cursor" not in state and state["characters"] == 5
 
 
 # --- active and crawl ---------------------------------------------------------------------
