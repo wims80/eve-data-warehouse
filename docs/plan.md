@@ -4,8 +4,8 @@ Status: M0 to M5 complete (2026-10-07), M6 (entity coverage) complete
 (2026-10-09), M7 (gentler EVE Ref traffic) complete (2026-10-11), M8 (zKillboard
 as a second killmail source, one merged lake) complete (2026-10-12). Next M9
 (live killmails) complete (2026-10-13). M10 (entity discovery and manual
-add) complete (2026-10-16). M11 (market order snapshots) started
-2026-11-04.
+add) complete (2026-10-16). M11 (market order snapshots) complete
+(2026-11-10).
 
 Milestones are ordered so that each one leaves a working, testable system.
 Do not start a milestone before the previous one's acceptance checks pass.
@@ -549,6 +549,22 @@ sends only the year indexes, today's and yesterday's day indexes, the
 rotation and the new downloads; `verify` is clean for `market_orders`; the
 lake size per day matches design §7.4 within a factor of two; EVE Ref sends
 no 429 that the existing pace does not absorb.
+
+Result (2026-11-10): deployed 2026-11-05 15:41 UTC (0aff559). The backfill
+listed every day from 2021-06-19 and finished on 2026-11-09 after about 30
+hourly runs of 200 snapshots; since then each run sends about 18 listing
+requests (17 unchanged) and about 4 downloads, no HEADs. 2,467 snapshots
+imported by 2026-11-14 (one book a day before 2026-11-04, every snapshot
+since), 90,104 registered and skipped. The scheduled verify on 2026-11-10
+found 0 issues in 2,229 market order snapshots. The lake table is 39 GB
+(design §7.4 estimated about 43 GB); a full day is about 29 MB. EVE Ref sent
+no 429. Two upstream formats surfaced live and were fixed: an empty 37-byte
+snapshot (2026-02-19 00:15) is skipped as "empty upstream" and the next
+snapshot becomes the day's book (19a4c24); `universe_id` is `wormhole` for
+Thera orders in files up to at least 2023-05, and is dropped whatever its
+value (56f14a0). The wormhole rejection failed 12 runs on 2026-11-06 and
+stalled the backfill about a day, since the failed books kept taking the
+newest-200 slots.
 
 ## Consumers
 
