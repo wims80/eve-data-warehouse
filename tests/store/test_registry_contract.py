@@ -153,6 +153,7 @@ def test_objects_filters_and_ordering(registry: Registry) -> None:
     assert [o.object_key for o in ranged] == ["2026/killmails-2026-10-02.tar.bz2"]
     both = registry.objects(status=[ObjectStatus.NEW, ObjectStatus.FAILED])
     assert len(both) == 3
+    assert registry.objects(status=[]) == []
     assert registry.objects(dataset="market_history") == []
 
 
@@ -296,6 +297,16 @@ def test_refresh_queue_merges_and_orders(registry: Registry) -> None:
     )
     assert [e.entity_id for e in registry.refresh_pop(limit=10, now=soon)] == [3, 2]
 
+    # Duplicates within one push merge the same way as across pushes.
+    registry.refresh_push(
+        [
+            RefreshEntry("alliance", 7, priority=0, next_due_at=soon + timedelta(days=1)),
+            RefreshEntry("alliance", 7, priority=3, next_due_at=NOW),
+        ]
+    )
+    (merged,) = [e for e in registry.refresh_pop(limit=10, now=NOW) if e.kind == "alliance"]
+    assert merged.priority == 0 and merged.next_due_at == NOW
+
 
 def test_refresh_queue_orders_never_refreshed_and_stalest_first(registry: Registry) -> None:
     registry.refresh_push(
@@ -365,6 +376,25 @@ def test_refresh_filter_and_counts(registry: Registry) -> None:
         "character", [1, 2, 3, 4, 5], refreshed_before=NOW - timedelta(days=30)
     )
     assert stale == [1, 3, 4, 5]  # 1 is stale, 3 never refreshed, 4 and 5 unknown
+    # A stale entry backing off from a failure is queued already: not offered again.
+    registry.refresh_update(
+        RefreshEntry(
+            "character",
+            1,
+            priority=2,
+            next_due_at=NOW + timedelta(hours=4),
+            last_refreshed_at=NOW - timedelta(days=40),
+            failures=3,
+        )
+    )
+    month_ago = NOW - timedelta(days=30)
+    assert registry.refresh_filter("character", [1, 3], refreshed_before=month_ago, now=NOW) == [3]
+    # Once its backoff has passed it is offered again, so a higher class can take it.
+    later = NOW + timedelta(hours=5)
+    assert registry.refresh_filter("character", [1, 3], refreshed_before=month_ago, now=later) == [
+        1,
+        3,
+    ]
     assert registry.refresh_filter("character", []) == []
     assert registry.refresh_counts(now=NOW) == {1: (1, 1), 2: (2, 0), 3: (1, 1)}
 

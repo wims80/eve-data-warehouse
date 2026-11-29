@@ -65,25 +65,35 @@ class DiscoveryJob:
 
         # 1. New characters: past the highest id seen, to the end of the list.
         after = state.get("after")
-        if not isinstance(after, int):
+        # With no character stored there is no "past": the full walk covers the list and
+        # leaves its highest id as the starting point. Until that walk ends this step waits:
+        # started from the characters the refresh has stored meanwhile, it would read the
+        # rest of the list in one unbounded run (until 2026-11-29 the walk's progress was
+        # saved as ``after`` and did exactly that on the next run).
+        seeding = bool(state.get("seeding"))
+        if not isinstance(after, int) and not seeding:
             highest = self.entities.ids("characters", descending=True, limit=1)
             after = highest[0] if highest else None
-        seeding = after is None
+            if after is None:
+                seeding = True
+                state["seeding"] = True
         new_found = 0
-        # With no character stored there is no "past": the full walk covers the list and
-        # leaves its highest id as the starting point.
-        while after is not None:
+        while isinstance(after, int):
             ctx.check_cancelled()
             page = self.evekill.characters(after=after)
             new_found += self._take(registry, page, report)
+            previous = after
             listed = [i for r in page.rows if (i := _id(r, "character_id")) is not None]
             if listed:
-                after = max([after or 0, *listed])
+                after = max([after, *listed])
             if page.cursor is not None:
-                after = max(after or 0, page.cursor)
+                after = max(after, page.cursor)
             state["after"] = after
             self._save(registry, state)
             if not page.has_more or page.cursor is None:
+                break
+            if after <= previous:
+                log.warning("discovery: eve-kill's cursor stopped at %d; ending this walk", after)
                 break
         state["new_found"] = int(state.get("new_found", 0)) + new_found
         log.info("discovery: %d characters past the highest id were new to us", new_found)
@@ -104,15 +114,30 @@ class DiscoveryJob:
                 state["full_found"] = int(state.get("full_found", 0)) + found
                 last = [i for r in page.rows if (i := _id(r, "character_id")) is not None]
                 if seeding and last:
-                    state["after"] = max(int(state.get("after") or 0), *last)
+                    state["seeded_up_to"] = max(int(state.get("seeded_up_to") or 0), *last)
                 if not page.has_more or page.cursor is None:
                     state["full_done_at"] = self.now().isoformat()
                     state.pop("full_after", None)
+                    if seeding:
+                        # The walk's highest id is where the walk past the highest starts.
+                        state.pop("seeding", None)
+                        seeded = state.pop("seeded_up_to", None)
+                        if isinstance(seeded, int):
+                            state["after"] = seeded
                     self._save(registry, state)
                     log.info(
                         "discovery: full walk complete, %d pages, %d characters new to us",
                         state["full_pages"],
                         state["full_found"],
+                    )
+                    break
+                if cursor is not None and page.cursor <= cursor:
+                    # Not marked complete: the rest of the list is unread. The next run
+                    # tries again from the same place, one page.
+                    log.warning(
+                        "discovery: eve-kill's cursor stopped at %d; the full walk resumes "
+                        "next run",
+                        page.cursor,
                     )
                     break
                 cursor = page.cursor

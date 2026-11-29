@@ -74,9 +74,12 @@ def test_lock_holder_reports_service_url(settings: Settings) -> None:
         with pytest.raises(LockHeldError, match=r"service at http://127.0.0.1:8470") as info:
             other.acquire()
         assert info.value.holder.pid is not None
+        own = lock.holder()  # the holder itself knows where it serves, too
+        assert own is not None and own.service_url == "http://127.0.0.1:8470"
     finally:
         lock.release()
     assert WriterLock(settings.lock_path).holder() is None
+    assert settings.lock_path.read_text() == ""  # names no process once released
     with WriterLock(settings.lock_path) as plain:
         assert plain.holder() is not None and plain.holder().service_url is None  # type: ignore[union-attr]
         held = WriterLock(settings.lock_path).holder()

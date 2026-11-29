@@ -14,9 +14,15 @@ import respx
 
 from evedw.config import Settings
 from evedw.domain.datasets import MARKET_ORDERS
-from evedw.domain.registry import ObjectStatus, RunStatus, Trigger
+from evedw.domain.registry import (
+    DiscoveredObject,
+    NewRevision,
+    ObjectStatus,
+    RunStatus,
+    Trigger,
+)
 from evedw.domain.schemas import partition_name
-from evedw.jobs.order_book import snapshot_counts
+from evedw.jobs.order_book import book_at, snapshot_counts
 from evedw.jobs.order_sync import OrderSyncJob, load_listed
 from evedw.jobs.runner import JobRunner, WriterLock
 from evedw.jobs.verify import verify_dataset
@@ -43,6 +49,8 @@ class FakeOrders:
 
     def __init__(self, router: respx.Router) -> None:
         self.days: dict[date, dict[str, bytes]] = {}
+        self.served: dict[str, bytes] = {}
+        """File bodies a download gets instead of the listed one: rewritten meanwhile."""
         self.hits: Counter[str] = Counter()
         router.route(method__in=["GET", "HEAD"], url__startswith=PREFIX).mock(
             side_effect=self._handle
@@ -89,7 +97,7 @@ class FakeOrders:
             ]
             return httpx.Response(200, json={"files": files, "path": "x"})
         day = date.fromisoformat(parts[-2])
-        data = self.days.get(day, {}).get(parts[-1])
+        data = self.served.get(parts[-1], self.days.get(day, {}).get(parts[-1]))
         if data is None:
             return httpx.Response(404)
         headers = {"ETag": f'"{md5(data)}"', "Content-Length": str(len(data))}
@@ -193,6 +201,21 @@ def test_a_quiet_sync_reads_recent_days_and_the_rotation_only(env: Env) -> None:
     assert FULL in reread and len(reread) == 3
 
 
+def test_a_snapshot_rewritten_during_the_sync_has_its_day_read_again(env: Env) -> None:
+    for d in range(1, 6):
+        env.fake.put(date(2026, 10, d), "00-15-06", A)
+    day = date(2026, 10, 2)
+    env.fake.served[name(day, "00-15-06")] = B  # rewritten between listing and download
+    env.sync(recheck=0)
+    assert env.status(day, "00-15-06") is ObjectStatus.CHANGED
+
+    env.fake.put(day, "00-15-06", B)
+    del env.fake.served[name(day, "00-15-06")]
+    run = env.sync(recheck=0)
+    assert run.objects_changed == 1
+    assert env.status(day, "00-15-06") is ObjectStatus.IMPORTED
+
+
 def test_never_listed_days_are_read_in_slices_newest_first(env: Env) -> None:
     for d in range(1, 11):
         env.fake.put(date(2026, 10, d), "00-15-06", A)
@@ -220,6 +243,70 @@ def test_a_late_snapshot_slots_into_its_day(env: Env) -> None:
     }
     report = env.verify()
     assert report.ok, report.to_text()
+
+
+def test_a_repeated_book_verifies_and_survives_a_snapshot_slotted_in_before_it(
+    env: Env,
+) -> None:
+    env.fake.put(FULL, "00-15-06", A)
+    env.fake.put(FULL, "01-15-06", A)  # served again unchanged: no rows of its own
+    env.sync()
+    assert env.counts(FULL) == {at(FULL, "00-15-06"): 41}
+    report = env.verify()
+    assert report.ok, report.to_text()
+
+    env.fake.put(FULL, "00-45-06", B)
+    env.sync()
+    rows = env.lake.read_partition("market_orders", partition_name("market_orders", FULL))
+    assert rows is not None
+
+    def ids(hhmmss: str) -> list[int | None]:
+        return book_at(rows, at(FULL, hhmmss)).column("order_id").to_pylist()
+
+    assert ids("01-15-06") == ids("00-15-06") != ids("00-45-06")
+    report = env.verify()
+    assert report.ok, report.to_text()
+
+
+def test_a_snapshot_never_merged_is_missing_even_when_its_count_matches(env: Env) -> None:
+    env.fake.put(FULL, "00-15-06", A)
+    env.sync()
+    # Recorded imported with the day's count, but its rows never reached the partition.
+    key = f"{FULL.year}/{name(FULL, '01-15-06')}"
+    now = datetime.now(UTC)
+    env.registry.upsert_objects(
+        [
+            DiscoveredObject(
+                dataset="market_orders",
+                object_key=key,
+                url=f"{PREFIX}/{key}",
+                logical_date=FULL,
+                etag="e",
+                size=1,
+                last_modified=None,
+                expected_count=None,
+            )
+        ],
+        now=now,
+    )
+    revision = env.registry.add_revision(
+        NewRevision(
+            dataset="market_orders",
+            object_key=key,
+            sha256="b" * 64,
+            size=1,
+            raw_path="none",
+            upstream_etag="e",
+            upstream_last_modified=None,
+            parser_version=MARKET_ORDERS.parser_version,
+            fetched_at=now,
+        )
+    )
+    env.registry.promote(
+        "market_orders", key, revision.revision, observed_count=41, verified=None, imported_at=now
+    )
+    report = env.verify()
+    assert [(i.kind, i.object_key) for i in report.issues] == [("missing_snapshot", key)]
 
 
 def test_a_vanished_snapshot_is_gone_and_its_rows_stay(env: Env) -> None:

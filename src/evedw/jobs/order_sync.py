@@ -68,6 +68,15 @@ def save_listed(registry: Registry, listed: Mapping[date, datetime], *, now: dat
     registry.state_put(LISTED_KEY, json.dumps(payload, separators=(",", ":")), now=now)
 
 
+def forget_listing(registry: Registry, day: date) -> None:
+    """Make ``day`` read again on the next sync, as if never listed. For a snapshot found
+    rewritten during the download: retried against the listing's stale ETag it fails the
+    same way, every run, until the recheck rotation reached its day again."""
+    listed = load_listed(registry)
+    if listed.pop(day, None) is not None:
+        save_listed(registry, listed, now=datetime.now(UTC))
+
+
 @dataclass(slots=True)
 class OrderSyncJob:
     client: EveRefClient
@@ -298,6 +307,8 @@ class OrderSyncJob:
                         raise
                     except UpstreamChangedError as exc:
                         deferred += 1
+                        if obj.logical_date is not None:
+                            forget_listing(ctx.registry, obj.logical_date)
                         log.info("rewritten upstream during the sync, retried next sync: %s", exc)
                     except Exception as exc:
                         log.exception("object failed")
@@ -419,8 +430,11 @@ class OrderSyncJob:
         snapshots: dict[str, int] = {}
         if info is not None and info.metadata.get(SNAPSHOTS_META):
             snapshots = json.loads(info.metadata[SNAPSHOTS_META])
+        times = {at for key in snapshots if (at := snapshot_time(key.rpartition("/")[2]))}
         snapshots[object_key] = revision.revision
-        merged = merge_snapshot(day, existing if existing is not None else EMPTY, snapshot)
+        merged = merge_snapshot(
+            day, existing if existing is not None else EMPTY, snapshot, merged=times
+        )
         self.lake.write_partition(
             TABLE,
             partition,

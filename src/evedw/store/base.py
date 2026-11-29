@@ -173,10 +173,18 @@ class Registry(Protocol):
     def refresh_update(self, entry: RefreshEntry) -> None: ...
 
     def refresh_filter(
-        self, kind: str, ids: Collection[int], *, refreshed_before: datetime | None = None
+        self,
+        kind: str,
+        ids: Collection[int],
+        *,
+        refreshed_before: datetime | None = None,
+        now: datetime | None = None,
     ) -> list[int]:
         """The ``ids`` worth queueing, ascending: those with no entry, and when
-        ``refreshed_before`` is given also those never refreshed or refreshed before it."""
+        ``refreshed_before`` is given also those never refreshed or refreshed before it.
+        With ``now``, an entry still backing off from failures (``failures > 0`` and not
+        yet due) is left out: pushing it would pull its retry forward to now. Once its
+        backoff has passed it is offered like any other, so it can be promoted."""
         ...
 
     def refresh_counts(self, *, now: datetime) -> dict[int, tuple[int, int]]:
@@ -261,7 +269,8 @@ class EntityStore(Protocol):
     def upsert(self, table: str, rows: pa.Table) -> int:
         """Insert or replace by the table's primary key. An existing row is replaced only
         when the incoming ``observed_at`` is not older, so ESI data is never overwritten by
-        an older backfill snapshot. Returns the number of rows written."""
+        an older backfill snapshot. Returns the number of rows written: rows an older
+        observation lost, or a newer duplicate of the same key in the batch, are not."""
         ...
 
     def lookup(self, table: str, ids: Collection[int]) -> pa.Table:

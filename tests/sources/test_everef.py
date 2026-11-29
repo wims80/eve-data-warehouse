@@ -18,6 +18,7 @@ from evedw.sources.everef import (
     Pace,
     UpstreamChangedError,
     normalize_etag,
+    parse_http_date,
     parse_timestamp,
 )
 from tests.helpers import BASE_URL, FakeEveRef, market_csv_bz2, md5, publish_three_days
@@ -63,6 +64,17 @@ def test_normalizers() -> None:
     )
     assert parse_timestamp("2026-04-05T17:12:20") is None
     assert parse_timestamp(None) is None
+    assert parse_http_date("Sun, 29 Nov 2026 12:00:00 GMT") == datetime(
+        2026, 11, 29, 12, tzinfo=UTC
+    )
+    # "-0000" parses naive; HTTP dates are UTC, so it is taken as UTC.
+    assert parse_http_date("Sun, 29 Nov 2026 12:00:00 -0000") == datetime(
+        2026, 11, 29, 12, tzinfo=UTC
+    )
+    assert parse_http_date("Sun, 29 Nov 2026 13:00:00 +0100") == datetime(
+        2026, 11, 29, 12, tzinfo=UTC
+    )
+    assert parse_http_date("not a date") is None
 
 
 def test_year_index_and_totals(fake: FakeEveRef, client: EveRefClient) -> None:
@@ -250,6 +262,36 @@ def test_rate_limit_waits_as_asked_and_at_least_the_floor(router: respx.Router) 
     assert client._request("HEAD", url) is not None  # pyright: ignore[reportPrivateUsage]
     client.close()
     # Retry-After 90 is below the 120 s floor; no header on the second: the floor, doubled.
+    assert sleeps == [120.0, 240.0]
+
+
+def test_a_429_on_the_last_attempt_still_holds_the_next_request(router: respx.Router) -> None:
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    client = EveRefClient(
+        BASE_URL,
+        client=httpx.Client(),
+        attempts=2,
+        backoff_seconds=0.0,
+        sleep=sleep,
+        spacing=0.0,
+        clock=lambda: now[0],
+    )
+    refused = f"{BASE_URL}/market-history/2026/x.csv.bz2"
+    router.head(refused).mock(return_value=httpx.Response(429))
+    other = f"{BASE_URL}/market-history/2026/y.csv.bz2"
+    router.head(other).mock(return_value=httpx.Response(200, headers={"ETag": '"e"'}))
+    with pytest.raises(DownloadError):
+        client._request("HEAD", refused)  # pyright: ignore[reportPrivateUsage]
+    assert sleeps == [120.0]
+    # The give-up 429 holds the pace too: the next file waits instead of going out at once.
+    assert client._request("HEAD", other) is not None  # pyright: ignore[reportPrivateUsage]
+    client.close()
     assert sleeps == [120.0, 240.0]
 
 

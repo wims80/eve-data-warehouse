@@ -15,8 +15,8 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,6 +38,7 @@ from evedw.sources.everef import (
     parse_http_date,
 )
 from evedw.sources.gate import RequestGate
+from evedw.sources.state_file import write_state
 from evedw.store.base import ResponseCache
 
 log = logging.getLogger(__name__)
@@ -101,13 +102,7 @@ def load_policy(path: Path) -> ZKillboardPolicy:
 
 
 def save_policy(path: Path, policy: ZKillboardPolicy) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(policy.to_dict(), fh, indent=1, sort_keys=True)
-        fh.flush()
-        os.fsync(fh.fileno())
-    tmp.replace(path)
+    write_state(path, policy.to_dict())
 
 
 class ZKillboardClient(EveRefClient):
@@ -178,11 +173,17 @@ class ZKillboardClient(EveRefClient):
         return ZKillboardRefused(f"{url}: HTTP {status}")
 
     def _pace(self) -> None:
-        """The policy check; spacing and the one request in flight are the gate's turn."""
-        self._check_policy()
+        """Nothing: the policy check is made inside the turn (``_turn``)."""
 
-    def _turn(self) -> AbstractContextManager[None]:
-        return self._gate.turn(self._spacing, self._clock, self._sleep)
+    @contextmanager
+    def _turn(self) -> Generator[None]:
+        """The gate's turn, which holds the one request in flight at the spacing, with the
+        policy checked inside it. Checked before taking the turn, a request queued behind
+        one that got a 403 or 429 went out before the pause was recorded; a refusal is
+        recorded inside the turn for the same reason."""
+        with self._gate.turn(self._spacing, self._clock, self._sleep):
+            self._check_policy()
+            yield
 
     def refresh_headers(
         self,
@@ -309,7 +310,6 @@ class ZKillboardClient(EveRefClient):
         last_error: Exception | None = None
         for attempt in range(self._attempts):
             self._count(downloads=1)
-            self._pace()
             digest = hashlib.sha256()
             written = 0
             try:
@@ -364,11 +364,10 @@ class ZKillboardClient(EveRefClient):
             try:
                 if count is not None:
                     self._count(**{count: 1})
-                self._pace()
                 with self._turn():
                     response = self._client.request(method, url, headers=headers)
-                if response.status_code in REFUSED:
-                    raise self._refused(url, response.status_code)
+                    if response.status_code in REFUSED:
+                        raise self._refused(url, response.status_code)
                 if response.status_code == 404:
                     return None
                 if response.status_code == 304:

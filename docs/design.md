@@ -288,6 +288,7 @@ src/evedw/
     evekill.py         eve-kill character and member lists under the policy of section 11b
     gate.py            one request in flight, spaced, per source and process
     agent.py           the User-Agent the third-party sources get
+    state_file.py      atomic writes of the clients' JSON state (policy.json)
     esi/
       client.py        httpx client, headers, compatibility date, conditional requests
       policy.py        pacing, error limits, Retry-After, budget; persisted as JSON
@@ -303,6 +304,7 @@ src/evedw/
       migrations/*.sql registry schema versions
   jobs/
     runner.py          writer lock, run log, cancellation, trigger source
+    recovery.py        at startup: runs and objects a killed process left unfinished
     catalog.py         job names, parameter validation, builds a job from name + params
     scheduler.py       asyncio interval scheduler
     sync.py            discover + fetch + import per dataset, newest first
@@ -489,7 +491,10 @@ discover   fetch per-year index.json for the object listing, then HEAD a
            A sweep runs in slices (decided 2026-10-20): each run HEADs the
            objects after the cursor, oldest first, for at most
            `EVEDW_SWEEP_SLICE` (15 minutes), saving the cursor in registry
-           state (`sweep:<dataset>`) every ten objects, and the scheduler runs
+           state (`sweep:<dataset>`) every ten objects, each ten upserted
+           before the cursor moves past them (until 2026-11-29 they waited
+           for the end of the run, so a stopped slice lost the headers
+           behind its cursor for the whole pass), and the scheduler runs
            the next slice `EVEDW_SWEEP_CONTINUE` (an hour) after the last
            until the pass is complete; `EVEDW_SWEEP_INTERVAL` (a week) then
            counts from the end of the pass. The first unsliced killmail sweep,
@@ -621,8 +626,14 @@ Properties this gives:
 - A backfilled day is just revision N+1 of an object. The registry keeps the
   full chain, so "what changed since my last pull" is a query.
 - Interrupted runs leave at most a `.tmp` file and an object in `fetching`
-  or `importing`; the next run redoes that object. Readers never see a
-  partial day because the replace is atomic.
+  or `importing`; the next run redoes that object. A cancelled run marks it
+  `failed` itself; after a kill (SIGKILL, OOM, power loss) the service, or a
+  CLI job run without it, marks every object still `fetching` or
+  `importing` `failed` when it next takes the writer lock, beside recording
+  the dead process's runs `cancelled`
+  (decided 2026-11-29: nothing selected those statuses, so a killed object
+  stayed unimported until upstream rewrote it). Readers never see a partial
+  day because the replace is atomic.
 - Raising `parser_version` for a dataset marks every object `changed`
   without refetching: import reuses the retained raw file.
 - Count mismatches do not block import. The revision is marked unverified
@@ -706,7 +717,12 @@ because upstream files spill over: EVE Ref's 2026-01-06 file also carries
 14,042 killmails of 2026-01-05, which is how 14,043 ids came to sit in two
 day partitions before the merge. Each sync merges the days it imported, and
 `evedw killmails merge [--from --to]` (job `killmails:merge`) rebuilds any
-range; a merged partition is written through `data.parquet.tmp` and
+range. Before a source day's partitions are written, the merged days it can
+reach are recorded in registry state (`killmails:merge_pending`); a merge
+removes each day it rebuilds, and every killmail sync also merges whatever
+is still recorded (decided 2026-11-29: the merge ran only at the end of a
+sync, so a run cancelled by a restart left its imported days stale in the
+merged layer, and no later sync looked at them again); a merged partition is written through `data.parquet.tmp` and
 `os.replace` like every other, and its metadata names the source partitions
 and revisions it was built from.
 
@@ -988,7 +1004,13 @@ the cursor the last run saved, until it has reached the end once. On every
 page the characters we do not store, and the corporations and alliances they
 name that we do not store, go on the queue as `change`, and the refresh
 slices fetch them from ESI. Progress is saved after every page, so a stopped
-run resumes where it was. It runs every `EVEDW_DISCOVER_INTERVAL` (hourly) in
+run resumes where it was. While the walk seeds an empty store, the walk past
+the highest id waits for it and the highest id it listed is kept apart
+(`seeded_up_to`) until the walk ends (decided 2026-11-29: saved as the
+starting point at once, the next run read the rest of the list past it in
+one unbounded run). A cursor that does not advance ends that walk for the
+run with a warning, and an unfinished full walk is not marked complete. It
+runs every `EVEDW_DISCOVER_INTERVAL` (hourly) in
 the archive lane, since it sends no ESI request; a run with nothing new costs
 one request. With no character stored there is no "past", so the new walk
 waits for the full walk to provide the highest id.
@@ -1134,7 +1156,10 @@ the next snapshot's time are recomputed, and the day is written to
 late, or one rewritten upstream, therefore slots in anywhere in the day.
 The partition's `evedw.snapshots` metadata lists each snapshot's object
 key and revision. `observed_count` is the number of orders in the
-snapshot.
+snapshot. A snapshot whose book equals the one before it has no rows of
+its own; the metadata is what records it, so a snapshot slotted in before
+it recomputes its rows against it, and verify counts it with the book of
+the snapshot before it.
 
 A parser change needs the snapshots again, because no raw file is kept:
 raising `parser_version` re-downloads every imported snapshot. Prefer a
@@ -1175,7 +1200,10 @@ time is computed when its run finishes, so the cadence is measured from the
 end of the previous run and a slow run never queues itself twice. A failed
 run reschedules at the normal interval with the error in the run log. At
 startup the next-due times are seeded from the run log: the last run of the
-same job with the same parameters counts whatever its trigger, so a manual
+same job with the same parameters counts whatever its trigger, however far
+back it lies (until 2026-11-29 only the last 50 runs of a job were read, so
+the weekly zKillboard sweep fell behind the hourly syncs of the same job
+after two days and every restart ran it again), so a manual
 sync pushes the next scheduled one back a full interval, and a restart does
 not reset a weekly job. A cancelled run does not count: it stopped before
 finishing, so after a restart its job is due again. An entry with no recorded run is due immediately,
@@ -1462,7 +1490,12 @@ again before the client changes:
 - A 403 or 429 is not retried: every zKillboard request stops for an hour,
   logged at warning level and shown by `evedw zkillboard status`; the third
   in a UTC day stops zKillboard work until an operator runs `evedw
-  zkillboard resume`. State lives in `data/zkillboard/policy.json`.
+  zkillboard resume`. State lives in `data/zkillboard/policy.json`. The
+  policy is checked, and a refusal recorded, inside the gate's turn, so a
+  request waiting behind a refused one is not sent (until 2026-11-29 the
+  check came before the turn). A sync stops its imports at the first
+  refusal; the refused day and the remaining ones keep their status, since
+  a pause of the source is no fault of a day.
 - No polling of `/cache/bypass/healthcheck/`; no query strings on API paths.
 
 ### 11b. eve-kill policy
@@ -1512,7 +1545,11 @@ so the pacing is ours, and gentle:
   2026-10-19 the weekly verify failed on 18 killmail days 1 to 8 short;
   each day's matching archive had been built 7 to 11 hours before verify
   ran, and its own count equalled what the next sync imported.
-- Partitions on disk with no registry row, and the reverse.
+- Partitions on disk with no registry row, and the reverse. An object
+  with a current revision accounts for its partition whatever its status:
+  gone upstream, changed and awaiting re-import, or failed since, and its
+  partition, row count and raw file are checked like an imported one's;
+  only an imported object's count is compared with totals.json.
 - Unknown JSON keys recorded by imports.
 - Raw files the warehouse stores gzip-compressed (zKillboard's day files)
   are hashed decompressed, because their sha256 is of the file as served.

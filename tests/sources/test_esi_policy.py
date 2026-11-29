@@ -85,6 +85,8 @@ def test_budget_is_per_day() -> None:
     policy.charge(date(2026, 10, 5))
     assert policy.budget_remaining(3, date(2026, 10, 5)) == 1
     assert policy.budget_remaining(3, date(2026, 10, 6)) == 3
+    # Read on the next day before any request: yesterday's count is not today's.
+    assert policy.used_on(date(2026, 10, 5)) == 2 and policy.used_on(date(2026, 10, 6)) == 0
     policy.charge(date(2026, 10, 6))
     assert policy.budget_used == 1
 
@@ -117,6 +119,11 @@ def test_warning_signs_double_the_spacing_once_a_minute_up_to_the_ceiling() -> N
         "/r", 200, {"x-ratelimit-limit": "150/15m", "x-ratelimit-remaining": "70"}, 1400.0
     )
     assert warning == "rate-limit bucket at 70 of 150"
+
+
+def test_a_floor_above_the_ceiling_is_still_honoured() -> None:
+    policy = Policy(floor=MAX_SPACING * 2, spacing=MAX_SPACING * 2)
+    assert policy.pace() == MAX_SPACING * 2
 
 
 def test_calm_halves_the_spacing_back_to_the_floor() -> None:

@@ -1,11 +1,12 @@
 """Discovery must not trust the index's etag; the file's own headers decide."""
 
+import threading
 from datetime import date, timedelta
 
 import pytest
 
 from evedw.domain.datasets import MARKET_HISTORY
-from evedw.domain.registry import RunStatus, Trigger
+from evedw.domain.registry import ObjectStatus, RunStatus, Trigger
 from evedw.jobs import sweep as sweeps
 from evedw.jobs.importers import importer_for
 from evedw.jobs.runner import JobCancelled, JobRunner
@@ -185,5 +186,61 @@ def test_a_sliced_sweep_checks_old_days_oldest_first_and_resumes(
     assert not progress.in_progress and progress.finished_at is not None
 
 
+def test_a_cancelled_sweep_slice_keeps_the_headers_behind_its_cursor(
+    env: SyncEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evedw.jobs.sync.SWEEP_CHUNK", 2)
+    days = sorted(TODAY - timedelta(days=400 + n) for n in range(5))
+    for day in days:
+        env.fake.put(day, market_csv_bz2(day, rows=100), expected=100)
+    env.sync()
+    # The oldest day is rewritten upstream while the index still lists the old file.
+    oldest = days[0]
+    env.fake.stale_index[oldest] = env.fake.files[oldest]
+    env.fake.put(oldest, market_csv_bz2(oldest, rows=150), expected=150)
+    cancel = threading.Event()
+    calls = [0]
+
+    def clock() -> float:
+        calls[0] += 1
+        if calls[0] == 3:  # the budget check before the second chunk
+            cancel.set()  # a restart arrives
+        return 0.0
+
+    job = SyncJob(
+        dataset=MARKET_HISTORY,
+        client=env.client,
+        importer=importer_for(MARKET_HISTORY, env.lake),
+        today=TODAY,
+        sweep=True,
+        sweep_slice=timedelta(hours=1),
+        clock=clock,
+    )
+    with pytest.raises(JobCancelled):
+        JobRunner(env.settings, env.registry, env.lock).run(
+            "sync:market_history", job, trigger=Trigger.SCHEDULE, cancel=cancel
+        )
+    progress = sweeps.load(env.registry, "market_history")
+    assert progress.cursor == env.obj(days[1]).object_key
+    # The first chunk's HEAD saw the rewrite; the next sync imports it.
+    assert env.obj(oldest).status is ObjectStatus.CHANGED
+
+
 def head_path(day: date) -> str:
     return f"HEAD /market-history/{day.year}/market-history-{day.isoformat()}.csv.bz2"
+
+
+def test_a_ranged_sync_leaves_known_days_outside_its_range_alone(env: SyncEnv) -> None:
+    old_day, recent = TODAY - timedelta(days=200), TODAY - timedelta(days=3)
+    first = market_csv_bz2(old_day, rows=100)
+    env.fake.put(old_day, first, expected=100)
+    env.fake.put(recent, market_csv_bz2(recent, rows=10), expected=10)
+    env.sync()
+    env.fake.put(old_day, market_csv_bz2(old_day, rows=150), expected=150)
+    env.sync(date_from=old_day, date_to=old_day)
+    assert env.obj(old_day).status is ObjectStatus.IMPORTED
+    # The index now lags behind the file the registry has checked.
+    env.fake.stale_index[old_day] = first
+    run = env.sync(date_from=recent, date_to=recent)
+    assert run.status is RunStatus.SUCCEEDED and run.objects_changed == 0
+    assert env.obj(old_day).status is ObjectStatus.IMPORTED

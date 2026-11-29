@@ -24,7 +24,7 @@ import pyarrow as pa
 
 from evedw.domain.schemas import LAKE_TABLES
 from evedw.store.base import QueryInfo, QueryParam
-from evedw.store.duckdb_lake.lake import DATA_FILE, ParquetLake
+from evedw.store.duckdb_lake.lake import DATA_FILE, ParquetLake, sql_literal
 
 _PARAM_LINE = re.compile(r"^--\s*param\s+(\w+)\s*:\s*(date|int|ids|str)\s*(required|optional)?\s*$")
 PARAM_KINDS = ("date", "int", "ids", "str")
@@ -128,10 +128,10 @@ class DuckDBQueries:
             if self._populated[table] == populated:
                 continue
             if populated:
-                glob = str(table_dir.resolve() / "*" / DATA_FILE)
+                glob = sql_literal(table_dir.resolve() / "*" / DATA_FILE)
                 self._con.execute(
                     f"CREATE OR REPLACE TEMP VIEW {table} AS "
-                    f"SELECT * FROM read_parquet('{glob}', hive_partitioning = false)"
+                    f"SELECT * FROM read_parquet({glob}, hive_partitioning = false)"
                 )
             else:
                 self._con.execute(f"DROP VIEW IF EXISTS {table}")

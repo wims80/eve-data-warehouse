@@ -28,7 +28,7 @@ from evedw.domain.schemas import (
     source_table,
 )
 from evedw.jobs.runner import JobOutcome, RunContext
-from evedw.store.base import Lake, PartitionInfo
+from evedw.store.base import Lake, PartitionInfo, Registry
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,43 @@ SPILL_DAYS = 1
 MERGE_LOCK = threading.Lock()
 """Held while one merged day is read from its sources and written: the live follower and a
 sync in the archive lane can merge the same day, and the later write must see both."""
+
+PENDING_STATE = "killmails:merge_pending"
+"""Registry state key: merged days a source import has touched and no merge has rebuilt
+since. A sync records them as it imports and clears them as it merges, so a run cancelled
+or killed between the two leaves them for the next sync instead of losing them."""
+
+_PENDING_LOCK = threading.Lock()
+"""Both killmail syncs can update the pending set; the read-modify-write is serialised."""
+
+
+def pending_days(registry: Registry) -> set[date]:
+    stored = registry.state_get(PENDING_STATE)
+    return {date.fromisoformat(d) for d in json.loads(stored)} if stored else set()
+
+
+def _save_pending(registry: Registry, days: set[date]) -> None:
+    value = json.dumps(sorted(d.isoformat() for d in days))
+    registry.state_put(PENDING_STATE, value, now=datetime.now(UTC))
+
+
+def add_pending(registry: Registry, days: Iterable[date]) -> None:
+    with _PENDING_LOCK:
+        pending = pending_days(registry)
+        before = len(pending)
+        pending.update(days)
+        if len(pending) != before:
+            _save_pending(registry, pending)
+
+
+def remove_pending(registry: Registry, days: Iterable[date]) -> None:
+    with _PENDING_LOCK:
+        pending = pending_days(registry)
+        before = len(pending)
+        pending.difference_update(days)
+        if len(pending) != before:
+            _save_pending(registry, pending)
+
 
 _KILLMAIL_COLUMNS = ", ".join(n for n in KILLMAILS.names if n != "source_date")
 _ATTACKER_COLUMNS = ", ".join(n for n in ATTACKERS.names if n != "source_date")
@@ -155,19 +192,35 @@ class KillmailMerge:
 
     def affected(self, days: Iterable[date]) -> list[date]:
         """Merged days a change to these source days can reach."""
+        return KillmailMerge.affected_days(days)
+
+    @staticmethod
+    def affected_days(days: Iterable[date]) -> list[date]:
         out: set[date] = set()
         for day in days:
             out.update(day + timedelta(days=d) for d in range(-SPILL_DAYS, SPILL_DAYS + 1))
         return sorted(out)
 
     def merge(
-        self, days: Collection[date], *, cancel: Callable[[], None] = lambda: None
+        self,
+        days: Collection[date],
+        *,
+        cancel: Callable[[], None] = lambda: None,
+        registry: Registry | None = None,
     ) -> MergeReport:
+        """Rebuild ``days`` in order. With ``registry``, the days rebuilt leave the pending
+        set (``PENDING_STATE``), also when a cancel or failure stops the loop part-way."""
         report = MergeReport()
-        for day in sorted(days):
-            cancel()
-            with MERGE_LOCK:
-                self._merge_one(report, day)
+        done: list[date] = []
+        try:
+            for day in sorted(days):
+                cancel()
+                with MERGE_LOCK:
+                    self._merge_one(report, day)
+                done.append(day)
+        finally:
+            if registry is not None and done:
+                remove_pending(registry, done)
         return report
 
     def _merge_one(self, report: MergeReport, day: date) -> None:
@@ -234,7 +287,7 @@ class MergeJob:
             and (self.date_to is None or d <= self.date_to)
         ]
         log.info("merging %d days", len(wanted))
-        report = merge.merge(wanted, cancel=ctx.check_cancelled)
+        report = merge.merge(wanted, cancel=ctx.check_cancelled, registry=ctx.registry)
         log.info(
             "merged %d days: %d killmails, %d from several sources, only one source: %s",
             report.days,

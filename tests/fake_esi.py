@@ -32,6 +32,7 @@ class FakeClock:
 class MemoryCache:
     def __init__(self) -> None:
         self.entries: dict[str, CachedResponse] = {}
+        self.closed = False
 
     def get(self, key: str) -> CachedResponse | None:
         return self.entries.get(key)
@@ -43,7 +44,7 @@ class MemoryCache:
         self.entries.pop(key, None)
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
 
 @dataclass(slots=True)

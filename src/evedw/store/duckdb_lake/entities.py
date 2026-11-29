@@ -59,7 +59,9 @@ class DuckDBEntityStore:
             try:
                 self._con.begin()
                 try:
-                    self._con.execute(
+                    # The statement's count leaves out the rows the observed_at guard and the
+                    # in-batch dedupe dropped: the rows actually written.
+                    written = self._con.execute(
                         f"INSERT INTO {table} ({columns}) "
                         f"SELECT {select_list} FROM ("
                         f"  SELECT * FROM incoming "
@@ -67,14 +69,14 @@ class DuckDBEntityStore:
                         f"    ORDER BY observed_at DESC) = 1"
                         f") ON CONFLICT ({key_list}) DO UPDATE SET {updates} "
                         f"WHERE excluded.observed_at >= {table}.observed_at"
-                    )
+                    ).fetchone()
                     self._con.commit()
-                except Exception:
+                except BaseException:  # Ctrl-C too, or the transaction stays open
                     self._con.rollback()
                     raise
             finally:
                 self._con.unregister("incoming")
-        return data.num_rows
+        return 0 if written is None else int(written[0])
 
     def lookup(self, table: str, ids: Collection[int]) -> pa.Table:
         schema = _check_table(table)
@@ -146,15 +148,20 @@ class DuckDBEntityStore:
                 f"{name}::TIMESTAMPTZ AS {name}" if schema.field(name).type == TIMESTAMP else name
                 for name in schema.names
             )
+            # The whole write under the lock, so two exports never share the .tmp file.
             with self._lock:
-                self._con.execute(
-                    f"COPY (SELECT {select_list} FROM {table} ORDER BY {order}) TO ? "
-                    "(FORMAT PARQUET, COMPRESSION ZSTD)",
-                    [str(tmp)],
-                )
-            with tmp.open("rb") as fh:
-                os.fsync(fh.fileno())
-            tmp.replace(final)
+                try:
+                    self._con.execute(
+                        f"COPY (SELECT {select_list} FROM {table} ORDER BY {order}) TO ? "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD)",
+                        [str(tmp)],
+                    )
+                    with tmp.open("rb") as fh:
+                        os.fsync(fh.fileno())
+                    tmp.replace(final)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
             written.append(final)
         dir_fd = os.open(directory, os.O_RDONLY)
         try:

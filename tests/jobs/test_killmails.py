@@ -3,6 +3,7 @@
 import io
 import json
 import tarfile
+import threading
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -11,14 +12,17 @@ from typing import Any
 import pytest
 
 from evedw.domain.datasets import KILLMAILS
-from evedw.domain.registry import ObjectStatus, RunStatus
+from evedw.domain.registry import ObjectStatus, RunStatus, Trigger
 from evedw.domain.schemas import ATTACKERS, ITEMS
 from evedw.domain.schemas import KILLMAILS as KILLMAILS_SCHEMA
+from evedw.jobs.importers import importer_for
+from evedw.jobs.killmail_merge import pending_days
 from evedw.jobs.killmails import NestingError, normalise_day
-from evedw.jobs.sync import SyncError
+from evedw.jobs.runner import JobCancelled, JobRunner
+from evedw.jobs.sync import SyncError, SyncJob
 from evedw.jobs.verify import verify_dataset
 from evedw.sources.archives import tar_json_to_ndjson
-from tests.helpers import KILLMAIL_FIXTURE, FakeEveRef, SyncEnv, killmail_name
+from tests.helpers import KILLMAIL_FIXTURE, TODAY, FakeEveRef, SyncEnv, killmail_name
 
 DAY = date(2026, 10, 1)
 
@@ -259,3 +263,37 @@ def test_sync_rejects_deeper_nesting_as_a_failed_object(env: SyncEnv, tmp_path: 
     assert env.lake.partitions("killmails") == []
     obj = env.registry.get_object("killmails", "2026/killmails-2026-10-01.tar.bz2")
     assert obj is not None and obj.status is ObjectStatus.FAILED
+
+
+def test_a_cancelled_sync_leaves_its_days_for_the_next_merge(env: SyncEnv, tmp_path: Path) -> None:
+    fake = env.fake_for(KILLMAILS, killmail_name)
+    fake.put(DAY, KILLMAIL_FIXTURE.read_bytes(), expected=50)
+    # Far enough back that importing it cannot reach the merged days of DAY.
+    fake.put(date(2026, 9, 20), make_archive(tmp_path / "d.tar.bz2", []), expected=0)
+    cancel = threading.Event()
+    importer = importer_for(KILLMAILS, env.lake)
+    inner = importer.import_revision
+
+    def import_then_cancel(*args: Any, **kwargs: Any) -> Any:
+        result = inner(*args, **kwargs)
+        cancel.set()  # a restart arrives after the first day is in the lake
+        return result
+
+    importer.import_revision = import_then_cancel  # type: ignore[method-assign]
+    job = SyncJob(dataset=KILLMAILS, client=env.client, importer=importer, today=TODAY)
+    runner = JobRunner(env.settings, env.registry, env.lock)
+    with pytest.raises(JobCancelled):
+        runner.run("sync:killmails", job, trigger=Trigger.MANUAL, cancel=cancel)
+    obj = env.registry.get_object("killmails", "2026/killmails-2026-10-01.tar.bz2")
+    assert obj is not None and obj.status is ObjectStatus.IMPORTED
+    later = env.registry.get_object("killmails", "2026/killmails-2026-09-20.tar.bz2")
+    assert later is not None and later.status is not ObjectStatus.IMPORTED
+    assert env.lake.partitions("killmails") == []
+    assert DAY in pending_days(env.registry)
+
+    # The next sync imports only the other day, and still merges what the last one left.
+    run = env.sync(KILLMAILS)
+    assert run.status is RunStatus.SUCCEEDED
+    assert [p.partition for p in env.lake.partitions("killmails")] == ["source_date=2026-10-01"]
+    assert env.lake.read("killmails").num_rows == 50
+    assert pending_days(env.registry) == set()

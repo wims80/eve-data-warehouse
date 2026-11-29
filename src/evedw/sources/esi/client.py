@@ -9,7 +9,6 @@ so a restart never forgets a cooldown or a stop. Response bodies and validators 
 import hashlib
 import json
 import logging
-import os
 import random
 import threading
 import time
@@ -32,6 +31,7 @@ from evedw.sources.esi.policy import (
     server_up,
 )
 from evedw.sources.everef import user_agent
+from evedw.sources.state_file import write_state
 from evedw.store.base import CachedResponse, ResponseCache
 
 log = logging.getLogger(__name__)
@@ -112,8 +112,11 @@ def expiry(headers: Mapping[str, str], now: int, fallback: int) -> int:
                 continue
             return now + max(0, ttl - elapsed)
     expires_header = header(headers, "expires")
-    expires = http_date(expires_header) if expires_header else None
-    if expires is not None:
+    if expires_header is not None:
+        expires = http_date(expires_header)
+        if expires is None:
+            # RFC 9111 §5.3: an invalid Expires, "0" in particular, means already expired.
+            return now
         return now + max(0, expires - served - elapsed)
     return now + fallback
 
@@ -136,13 +139,7 @@ def load_policy(path: Path) -> Policy:
 
 def save_policy(path: Path, policy: Policy) -> None:
     """Write the policy state atomically."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(policy.to_dict(), fh, indent=1, sort_keys=True)
-        fh.flush()
-        os.fsync(fh.fileno())
-    tmp.replace(path)
+    write_state(path, policy.to_dict())
 
 
 class EsiClient:
@@ -178,8 +175,10 @@ class EsiClient:
         self._policy = self._load_policy()
 
     def close(self) -> None:
+        """Closes the response cache too, as ``EveRefClient`` does: each job opens its own."""
         if self._owns_client:
             self._client.close()
+        self._cache.close()
 
     # -- policy state --------------------------------------------------------------------
 
@@ -216,6 +215,10 @@ class EsiClient:
         (design §11). While paused, ``/status`` is checked at most once a minute and the
         pause ends when it shows the server back. Every request passes through here."""
         policy = self._policy
+        if policy.stopped:
+            # Stopped outranks the pause: nothing is checked or written, so an operator's
+            # `evedw esi resume` is not overwritten by a /status bookkeeping save.
+            raise EsiStoppedError(f"ESI access is stopped: {policy.stopped}; resume to continue")
         if policy.downtime_due(self._clock()):
             self._pause("daily downtime at 11:00 UTC")
         if not policy.downtime_since:
@@ -341,6 +344,11 @@ class EsiClient:
         last_error: str = "no attempt made"
         tries = attempts or self._attempts
         for attempt in range(tries):
+            if attempt and policy.budget_remaining(self._budget, self._today()) <= 0:
+                # Retries are requests too: they stop at the budget like any other.
+                raise EsiBudgetError(
+                    f"daily ESI budget of {self._budget} requests is spent ({last_error})"
+                )
             self._wait_until(policy.ready_at(bucket_route, self._clock()))
             policy.requests += 1
             policy.retries += int(attempt > 0)
@@ -409,6 +417,9 @@ class EsiClient:
                 self._store(key, entry, merged_headers)
                 return self._from_cache(entry, not_modified=True)
             text = response.text
+            if 300 <= status < 400:
+                # Redirects are not followed (one request per call); the body is no answer.
+                raise EsiTransientError(f"ESI {route}: unexpected HTTP {status} redirect")
             if 400 <= status < 500:
                 raise EsiPermanentError(route, status, text)
             try:

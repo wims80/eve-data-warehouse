@@ -363,6 +363,9 @@ class BackfillImporter:
     def dataset(self) -> Dataset:
         return ENTITIES_BACKFILL
 
+    def before_import(self, ctx: RunContext, obj: SourceObject) -> None:
+        """Nothing to record before an import."""
+
     def finish(self, ctx: RunContext, days: Collection[date]) -> None:
         """Nothing to do after the run."""
 

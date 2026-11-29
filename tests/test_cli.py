@@ -1,7 +1,7 @@
 import json
 import re
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
@@ -10,7 +10,11 @@ import respx
 from typer.testing import CliRunner
 
 from evedw.cli import app
+from evedw.config import Settings
+from evedw.domain.registry import ObjectStatus
 from evedw.jobs.runner import WriterLock
+from evedw.store import open_registry
+from tests.store.test_registry_contract import discovered
 
 runner = CliRunner()
 
@@ -85,6 +89,26 @@ def test_entities_export_before_seed_writes_empty_files(data_dir: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "5 files written, 0 rows written" in result.output
     assert (data_dir / "lake" / "entities" / "characters.parquet").is_file()
+
+
+def test_a_local_job_first_recovers_what_a_killed_process_left(data_dir: Path) -> None:
+    assert runner.invoke(app, ["--data-dir", str(data_dir), "migrate"]).exit_code == 0
+    settings = Settings(data_dir=data_dir, _env_file=None)  # type: ignore[call-arg]
+    key = "2026/killmails-2026-10-01.tar.bz2"
+    registry = open_registry(settings)
+    try:
+        registry.upsert_objects([discovered(key)], now=datetime.now(UTC))
+        registry.mark("killmails", key, ObjectStatus.IMPORTING)
+    finally:
+        registry.close()
+    result = runner.invoke(app, ["--data-dir", str(data_dir), "entities", "export"])
+    assert result.exit_code == 0, result.output
+    registry = open_registry(settings)
+    try:
+        obj = registry.get_object("killmails", key)
+        assert obj is not None and obj.status is ObjectStatus.FAILED
+    finally:
+        registry.close()
 
 
 # --- with a service running -----------------------------------------------------------------

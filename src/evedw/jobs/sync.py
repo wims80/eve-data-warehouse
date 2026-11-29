@@ -29,6 +29,7 @@ from evedw.jobs import sweep as sweeps
 from evedw.jobs.runner import JobCancelled, JobOutcome, RunContext
 from evedw.logs import log_context
 from evedw.sources.everef import CONCURRENCY, EveRefClient, UpstreamChangedError
+from evedw.sources.zkillboard import ZKillboardRefused
 from evedw.store.base import PartitionInfo
 
 log = logging.getLogger(__name__)
@@ -71,9 +72,16 @@ class Importer(Protocol):
         """Normalise ``raw_file`` into the lake. Must not touch the registry."""
         ...
 
+    def before_import(self, ctx: RunContext, obj: SourceObject) -> None:
+        """Before ``import_revision`` changes the lake: killmails record the merged days the
+        object can reach as awaiting a merge, so a run that stops before ``finish`` leaves
+        them for the next one; other datasets do nothing."""
+        ...
+
     def finish(self, ctx: RunContext, days: Collection[date]) -> None:
         """After the run's imports, with the logical days it imported: killmails merge
-        them into the merged layer; other datasets do nothing."""
+        them, and any an earlier run left, into the merged layer; other datasets do
+        nothing."""
         ...
 
 
@@ -157,8 +165,14 @@ class SyncJob:
             log.info("offline: no discovery, the registry is taken as it stands")
         else:
             found = self.client.discover(self.dataset, self._years())
-            found = self._refresh_headers(ctx, found)
+            found, swept = self._refresh_headers(ctx, found)
             summary = registry.upsert_objects(found, now=now)
+            # Sweep chunks were upserted as they went, so here they count as unchanged.
+            summary = UpsertSummary(
+                new=summary.new + swept.new,
+                changed=summary.changed + swept.changed,
+                unchanged=summary.unchanged - swept.new - swept.changed,
+            )
             if self.date_from is None and self.date_to is None:
                 gone = registry.mark_missing(
                     self.dataset.name, {o.object_key for o in found}, now=now
@@ -189,8 +203,9 @@ class SyncJob:
 
     def _refresh_headers(
         self, ctx: RunContext, found: list[DiscoveredObject]
-    ) -> list[DiscoveredObject]:
-        """HEAD the files whose index metadata cannot be trusted.
+    ) -> tuple[list[DiscoveredObject], UpsertSummary]:
+        """HEAD the files whose index metadata cannot be trusted; returns them with what
+        a sweep slice already upserted.
 
         See ``EveRefClient.refresh_headers`` for why the index is not enough.
         """
@@ -201,12 +216,16 @@ class SyncJob:
         found = list(found)
         selected: list[int] = []
         for index, obj in enumerate(found):
+            known = existing.get(obj.object_key)
             if ranged:
-                # A targeted run touches only its range, and all of it.
+                # A targeted run touches only its range, and all of it. Outside it, a known
+                # object keeps what the registry holds: its headers were not checked, and
+                # index metadata (lagging, or absent for HTML listings) would mark it changed.
                 if self._in_range(obj.logical_date):
                     selected.append(index)
+                elif known is not None:
+                    found[index] = _with_known_headers(obj, known)
                 continue
-            known = existing.get(obj.object_key)
             if (
                 (self.sweep and self.sweep_slice is None)
                 or known is None
@@ -231,12 +250,7 @@ class SyncJob:
                 # The listing is unchanged, so this lagging entry is the one the last
                 # changed listing showed, and HEAD checked the file then: the registry holds
                 # what the file said, which is what a HEAD would say now.
-                found[index] = replace(
-                    obj,
-                    etag=known.upstream_etag,
-                    size=known.upstream_size,
-                    last_modified=known.upstream_last_modified,
-                )
+                found[index] = _with_known_headers(obj, known)
         result = list(found)
         if selected:
             log.info("refreshing headers of %d of %d objects", len(selected), len(found))
@@ -245,9 +259,10 @@ class SyncJob:
             )
             for index, obj in zip(selected, refreshed, strict=True):
                 result[index] = obj
+        swept = UpsertSummary()
         if self.sweep and self.sweep_slice is not None and not ranged:
-            self._sweep_slice(ctx, result, self.sweep_slice, checked=set(selected))
-        return result
+            swept = self._sweep_slice(ctx, result, self.sweep_slice, checked=set(selected))
+        return result, swept
 
     def _sweep_slice(
         self,
@@ -256,10 +271,12 @@ class SyncJob:
         budget: timedelta,
         *,
         checked: set[int],
-    ) -> None:
+    ) -> UpsertSummary:
         """HEAD the objects after the sweep cursor, oldest first, until ``budget`` is spent,
-        replacing them in ``found``. The cursor is saved after every chunk, so a cancelled
-        slice keeps its progress; the pass is complete once no object is left after it."""
+        replacing them in ``found``. Each chunk is upserted and then the cursor saved, so
+        a cancelled or killed slice keeps its progress and the headers behind the cursor;
+        saved before them, a stop lost the chunks the cursor had passed for the whole
+        pass. The pass is complete once no object is left after the cursor."""
         registry = ctx.registry
         progress = sweeps.load(registry, self.dataset.name)
         if not progress.in_progress:
@@ -271,6 +288,7 @@ class SyncJob:
         )
         deadline = self.clock() + budget.total_seconds()
         done = 0
+        swept = UpsertSummary()
         for start in range(0, len(order), SWEEP_CHUNK):
             if self.clock() >= deadline:
                 break
@@ -280,6 +298,10 @@ class SyncJob:
             )
             for index, obj in zip(chunk, refreshed, strict=True):
                 found[index] = obj
+            upserted = registry.upsert_objects([found[i] for i in chunk], now=datetime.now(UTC))
+            swept = UpsertSummary(
+                new=swept.new + upserted.new, changed=swept.changed + upserted.changed
+            )
             done += len(chunk)
             progress = replace(progress, cursor=found[chunk[-1]].object_key)
             sweeps.save(registry, self.dataset.name, progress, now=datetime.now(UTC))
@@ -287,13 +309,14 @@ class SyncJob:
             progress = replace(progress, cursor=None, finished_at=datetime.now(UTC))
             sweeps.save(registry, self.dataset.name, progress, now=datetime.now(UTC))
             log.info("sweep: checked %d headers, pass complete", done)
-            return
+            return swept
         log.info(
             "sweep: checked %d headers this slice, %d left in the pass, up to %s",
             done,
             len(order) - done,
             progress.cursor,
         )
+        return swept
 
     def _in_range(self, day: date | None) -> bool:
         """True when an explicit range was given and ``day`` falls inside it."""
@@ -364,6 +387,15 @@ class SyncJob:
                     except UpstreamChangedError as exc:
                         deferred += 1
                         log.info("rewritten upstream during the sync, retried next sync: %s", exc)
+                    except ZKillboardRefused as exc:
+                        # Paused or stopped: every later object would be refused without a
+                        # request and marked failed. Left as they are for the next sync.
+                        failures.append(f"{obj.object_key}: {type(exc).__name__}: {exc}")
+                        log.warning(
+                            "zKillboard refused (%s); the remaining objects wait for the next sync",
+                            exc,
+                        )
+                        break
                     except Exception as exc:
                         log.exception("object failed")
                         failures.append(f"{obj.object_key}: {type(exc).__name__}: {exc}")
@@ -425,6 +457,7 @@ class SyncJob:
                 revision = self._fetch(ctx, copy)
             registry.mark(self.dataset.name, obj.object_key, ObjectStatus.IMPORTING)
             raw_file = settings.data_dir / revision.raw_path
+            self.importer.before_import(ctx, obj)
             result = self.importer.import_revision(
                 ctx, obj, revision, raw_file=raw_file, scratch_dir=scratch
             )
@@ -454,6 +487,11 @@ class SyncJob:
             registry.mark(
                 self.dataset.name, obj.object_key, ObjectStatus.FAILED, error="interrupted"
             )
+            raise
+        except ZKillboardRefused:
+            # A pause or stop of the whole source, not a fault of this object: it keeps the
+            # status it had, so the refusal does not count against it.
+            registry.mark(self.dataset.name, obj.object_key, obj.status, error=obj.last_error)
             raise
         except UpstreamChangedError as exc:
             # Rewritten upstream since discovery: not a failure, the next sync takes fresh
@@ -574,6 +612,15 @@ class SyncJob:
         )
         ctx.registry.mark(self.dataset.name, obj.object_key, ObjectStatus.FETCHED)
         return revision
+
+
+def _with_known_headers(obj: DiscoveredObject, known: SourceObject) -> DiscoveredObject:
+    return replace(
+        obj,
+        etag=known.upstream_etag,
+        size=known.upstream_size,
+        last_modified=known.upstream_last_modified,
+    )
 
 
 def partition_metadata(

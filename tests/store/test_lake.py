@@ -153,3 +153,31 @@ def test_a_new_lake_is_current_and_gets_its_marker(tmp_path: Path) -> None:
     assert lake.layout_version() == 2
     assert lake.migrate_layout() == ["lake layout version 2"]
     assert (tmp_path / "lake" / "LAYOUT").read_text().strip() == "2"
+
+
+def test_a_failed_write_keeps_the_old_partition_and_leaves_no_tmp(
+    lake: ParquetLake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    day = date(2026, 10, 1)
+    lake.write_partition("market_history", "date=2026-10-01", rows(day, 4), metadata={})
+
+    def full_disk(_fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("evedw.store.duckdb_lake.lake.os.fsync", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        lake.write_partition("market_history", "date=2026-10-01", rows(day, 2), metadata={})
+    monkeypatch.undo()
+    (listed,) = lake.partitions("market_history")
+    assert listed.row_count == 4
+    assert sorted(p.name for p in listed.path.parent.iterdir()) == ["data.parquet"]
+
+
+def test_views_work_under_a_path_with_a_quote(tmp_path: Path) -> None:
+    lake = ParquetLake(tmp_path / "pilot's lake")
+    lake.write_partition(
+        "market_history", "date=2026-10-01", rows(date(2026, 10, 1), 3), metadata={}
+    )
+    con = duckdb.connect()
+    con.execute(lake.view_sql())
+    assert con.execute("SELECT count(*) FROM market_history").fetchone() == (3,)

@@ -69,6 +69,7 @@ class WriterLock:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._fh: IO[str] | None = None
+        self._service_url: str | None = None
 
     @property
     def held(self) -> bool:
@@ -95,16 +96,21 @@ class WriterLock:
             fh.write(f"{SERVICE_NOTE} {service_url}\n")
         fh.flush()
         self._fh = fh
+        self._service_url = service_url
 
     def holder(self) -> LockHolder | None:
-        """Who holds the lock right now, without taking it. ``None`` when it is free."""
+        """Who holds the lock right now, without taking it. ``None`` when it is free.
+
+        The probe is a shared lock on a read-only handle: it needs no write access to the
+        file. Like any probe it briefly conflicts with an exclusive acquire, so a process
+        starting at that instant can find the lock held; flock offers nothing better."""
         if self._fh is not None:
-            return LockHolder(pid=os.getpid(), service_url=None)
+            return LockHolder(pid=os.getpid(), service_url=self._service_url)
         if not self.path.exists():
             return None
-        with self.path.open("r+") as fh:
+        with self.path.open("r") as fh:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 fh.seek(0)
                 return LockHolder.parse(fh.read())
@@ -114,9 +120,14 @@ class WriterLock:
     def release(self) -> None:
         if self._fh is None:
             return
+        # Cleared first, so the file never names a process that no longer holds it.
+        self._fh.seek(0)
+        self._fh.truncate()
+        self._fh.flush()
         fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
         self._fh.close()
         self._fh = None
+        self._service_url = None
 
     def __enter__(self) -> Self:
         self.acquire()

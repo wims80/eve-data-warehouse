@@ -2,6 +2,7 @@
 
 import bz2
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -142,6 +143,21 @@ def test_a_late_snapshot_slots_in_and_a_rewrite_replaces_its_rows(
     assert forward.equals(backward)
     assert merge_snapshot(DAY, forward, second).equals(forward)
     assert merge_snapshot(DAY, forward, first).equals(forward)
+
+
+def test_a_snapshot_that_changed_nothing_keeps_its_book_when_one_slots_in_before_it(
+    first: Snapshot, second: Snapshot
+) -> None:
+    # Upstream serves the same book twice (T1 and T3); the copy at T3 adds no row.
+    t3 = datetime(2026, 11, 3, 13, 15, 6, tzinfo=UTC)
+    day = merge_snapshot(DAY, EMPTY, first)
+    day = merge_snapshot(DAY, day, replace(first, at=t3), merged={T1})
+    assert set(day.column("snapshot_time").to_pylist()) == {T1}
+    # A backfill brings the snapshot between them.
+    day = merge_snapshot(DAY, day, second, merged={T1, t3})
+    rebuilt = book_at(day, t3)
+    assert without_page_time(rebuilt).equals(without_page_time(first.orders.cast(rebuilt.schema)))
+    assert snapshot_counts(day)[t3] == first.orders.num_rows
 
 
 def test_counts_of_an_empty_day() -> None:

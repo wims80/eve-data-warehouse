@@ -78,6 +78,13 @@ def client(cache: MemoryCache, clock: FakeClock, policy_path: Path) -> Iterator[
     c.close()
 
 
+def test_close_releases_the_response_cache(
+    cache: MemoryCache, clock: FakeClock, policy_path: Path
+) -> None:
+    make_client(cache, clock, policy_path).close()
+    assert cache.closed
+
+
 def test_headers_and_user_agent(fake: FakeEsi, client: EsiClient) -> None:
     fake.put("/alliances/1", {"name": "A"})
     client.get("/alliances/1")
@@ -319,6 +326,8 @@ def test_expiry_honours_age_expires_and_no_store() -> None:
     assert expiry({"cache-control": "max-age=3600", "age": "600"}, 1000, 10) == 4000
     assert expiry({"cache-control": "no-store"}, 1000, 10) == 1000
     assert expiry({}, 1000, 3600) == 4600
+    # An invalid Expires, "0" in particular, means already expired, not the fallback.
+    assert expiry({"expires": "0"}, 1000, 3600) == 1000
     assert expiry({"expires": "Tue, 08 Sep 2026 00:00:00 GMT"}, 1000, 3600) == 1000 + (
         int(datetime(2026, 9, 8, tzinfo=UTC).timestamp()) - 1000
     )
@@ -460,3 +469,34 @@ def test_esi_requests_are_never_in_flight_at_once_across_clients(
     for t in threads:
         t.join()
     assert peak == 1
+
+
+def test_retries_stop_at_the_daily_budget(
+    fake: FakeEsi, cache: MemoryCache, clock: FakeClock, policy_path: Path
+) -> None:
+    client = make_client(cache, clock, policy_path, budget=2)
+    fake.put("/alliances/1", {}, status=503)
+    with pytest.raises(EsiBudgetError, match="HTTP 503"):
+        client.get("/alliances/1")
+    assert fake.hits["GET /alliances/1"] == 2  # not the five attempts a retry may take
+    assert client.budget_remaining() == 0
+    client.close()
+
+
+def test_a_redirect_is_no_answer(fake: FakeEsi, client: EsiClient, cache: MemoryCache) -> None:
+    fake.put("/alliances/1", {"name": "A"}, status=302, headers={"Location": "/elsewhere"})
+    with pytest.raises(EsiTransientError, match="redirect"):
+        client.get("/alliances/1")
+    assert not cache.entries
+
+
+def test_a_stopped_client_checks_and_writes_nothing_during_downtime(
+    fake: FakeEsi, cache: MemoryCache, policy_path: Path
+) -> None:
+    clock = FakeClock(now=ELEVEN - 120)
+    client = make_client(cache, clock, policy_path)
+    client.policy.stopped = "HTTP 420 on /alliances/1"
+    with pytest.raises(EsiStoppedError):
+        client.check_downtime()
+    assert not fake.hits and not policy_path.exists()
+    client.close()

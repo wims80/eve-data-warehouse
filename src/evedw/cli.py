@@ -22,6 +22,7 @@ from evedw.domain.registry import DatasetSummary, ImportRun, RunStatus, Trigger
 from evedw.domain.schemas import ENTITY_TABLES
 from evedw.domain.speed import Sample, describe
 from evedw.jobs.catalog import JobCatalog, UnknownJobError
+from evedw.jobs.recovery import recover_interrupted
 from evedw.jobs.refresh import DISCOVERY_STATE, refresh_status
 from evedw.jobs.runner import JobCancelled, LockHeldError, WriterLock
 from evedw.jobs.verify import VerifyReport, verify_dataset, verify_killmail_layers
@@ -136,6 +137,12 @@ def _dispatch(
             return run
     with _writer(settings) as (lock, registry):
         _require_migrated(registry)
+        # Holding the writer lock proves no other process works on anything left unfinished.
+        recover_interrupted(
+            registry,
+            now=datetime.now(UTC),
+            reason="interrupted: the process stopped before it finished",
+        )
         entities = open_entity_store(settings)
         try:
             catalog = JobCatalog(settings, registry, open_lake(settings), entities)
@@ -650,7 +657,7 @@ def entities_refresh(
         policy = load_policy(settings.esi_policy_path)
         print(
             f"esi requests={policy.requests} cache_hits={policy.cache_hits} "
-            f"budget_used_today={policy.budget_used}"
+            f"budget_used_today={policy.used_on(datetime.now(UTC).date())}"
         )
 
 
@@ -740,8 +747,7 @@ def _speed_sample(settings: Settings) -> Sample:
     return Sample(
         at=datetime.now(UTC),
         esi_requests=policy.requests,
-        budget_used=settings.esi_daily_budget
-        - policy.budget_remaining(settings.esi_daily_budget, datetime.now(UTC).date()),
+        budget_used=policy.used_on(datetime.now(UTC).date()),
         pace=max(policy.spacing, settings.esi_spacing),
         cycle=dict(sweeps.get("affiliation_cycle", {})),
         queue={name: numbers["entries"] for name, numbers in queue.items()},

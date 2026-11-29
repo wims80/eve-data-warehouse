@@ -9,15 +9,15 @@ recorded in the run log.
 import logging
 import threading
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 from evedw.config import Settings
 from evedw.domain.datasets import ENTITIES_BACKFILL, SYNC_DATASETS, Dataset, get_dataset
 from evedw.domain.ids import RunId
-from evedw.domain.registry import ImportRun, Trigger
+from evedw.domain.registry import ImportRun, RunStatus, Trigger
 from evedw.jobs.discovery import DiscoveryJob
 from evedw.jobs.entities import ExportJob
 from evedw.jobs.focus import KINDS as FOCUS_KINDS
@@ -220,11 +220,28 @@ class JobCatalog:
     ) -> ImportRun:
         """Run a job to completion under the run log. Re-raises the job's failure after
         the run is recorded, like ``JobRunner.run``."""
-        normalised = normalise_params(name, params)
-        with self._build(name, normalised) as fn:
+        with ExitStack() as stack:
+            try:
+                normalised = normalise_params(name, params)
+                fn = stack.enter_context(self._build(name, normalised))
+            except Exception as exc:
+                if run_id is not None:
+                    self._fail_queued(run_id, exc)
+                raise
             return JobRunner(self.settings, self.registry, lock).run(
                 name, fn, trigger=trigger, params=normalised, run_id=run_id, cancel=cancel
             )
+
+    def _fail_queued(self, run_id: RunId, exc: Exception) -> None:
+        """A queued run whose job could not even be built (a client that will not open, an
+        unreadable policy file): recorded as failed, or it stays queued and every waiter
+        on it waits for ever."""
+        now = datetime.now(UTC)
+        self.registry.begin_run(run_id, now=now)
+        self.registry.finish_run(
+            run_id, RunStatus.FAILED, now=now, error=f"{type(exc).__name__}: {exc}"
+        )
+        log.error("run %s could not start: %s: %s", run_id, type(exc).__name__, exc)
 
     def _client_for(self, dataset: Dataset) -> EveRefClient:
         return self.zkillboard_client() if dataset.source == "zkillboard" else self._everef()

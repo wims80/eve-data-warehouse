@@ -122,15 +122,19 @@ def body_ids(body: Any) -> list[int]:
     return sorted({v for v in body if isinstance(v, int) and v > 0})  # pyright: ignore[reportUnknownVariableType]
 
 
+class EsiBodyError(ValueError):
+    """A 200 whose JSON is not the shape the endpoint documents."""
+
+
 def _object(body: Any) -> Mapping[str, object]:
     if not isinstance(body, Mapping):
-        raise ValueError("ESI returned a non-object body")
+        raise EsiBodyError("ESI returned a non-object body")
     return body  # pyright: ignore[reportUnknownVariableType]
 
 
 def _array(body: Any) -> list[Mapping[str, object]]:
     if not isinstance(body, list):
-        raise ValueError("ESI returned a non-array body")
+        raise EsiBodyError("ESI returned a non-array body")
     return [item for item in body if isinstance(item, Mapping)]  # pyright: ignore[reportUnknownVariableType]
 
 
@@ -480,6 +484,7 @@ class RefreshJob:
             "alliance",
             sorted(set(live) & known),
             refreshed_before=self.now() - self.refresh_interval,
+            now=self.now(),
         )
         self._report.active_queued += self._queue(registry, "alliance", stale, RefreshClass.ACTIVE)
         if closed:
@@ -487,7 +492,11 @@ class RefreshJob:
 
     def _apply_alliance(self, registry: Registry, alliance_id: int, members: list[int]) -> None:
         listed = set(members)
-        stored = set(self.entities.ids("corporations", where={"alliance_id": alliance_id}))
+        # Deleted corporations keep their last alliance_id; never listed again, they would
+        # be queued as having left on every sweep, for one more 404 each.
+        stored = set(
+            self.entities.ids("corporations", live_only=True, where={"alliance_id": alliance_id})
+        )
         # A member no longer listed left, or switched to an alliance processed later in this
         # sweep: queue it without writing, the full refresh settles where it went.
         changed = stored - listed
@@ -503,6 +512,7 @@ class RefreshJob:
             "corporation",
             sorted(listed - changed),
             refreshed_before=self.now() - self.refresh_interval,
+            now=self.now(),
         )
         self._report.active_queued += self._queue(
             registry, "corporation", stale, RefreshClass.ACTIVE
@@ -708,7 +718,7 @@ class RefreshJob:
     def queue_active(self, registry: Registry, recent: Mapping[str, set[int]]) -> None:
         before = self.now() - self.refresh_interval
         for kind, ids in recent.items():
-            wanted = registry.refresh_filter(kind, ids, refreshed_before=before)
+            wanted = registry.refresh_filter(kind, ids, refreshed_before=before, now=self.now())
             self._report.active_queued += self._queue(registry, kind, wanted, RefreshClass.ACTIVE)
 
     # -- 5. crawl feed -------------------------------------------------------------------
@@ -826,7 +836,9 @@ class RefreshJob:
             self._report.refreshed += 1
             self._error()  # counted after the entry is parked, so it is never retried
             return
-        except EsiTransientError as exc:
+        except (EsiTransientError, EsiBodyError) as exc:
+            # A malformed body backs off like an outage: raised out of the slice, the entry
+            # would stay due and fail every later slice in the same place.
             failures = entry.failures + 1
             registry.refresh_update(
                 RefreshEntry(

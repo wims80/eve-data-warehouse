@@ -49,7 +49,10 @@ def describe(before: Sample, after: Sample, *, budget: int) -> list[str]:
     lines.append(esi)
     left = budget - after.budget_used
     midnight = datetime.combine(after.at.date() + timedelta(days=1), datetime.min.time(), UTC)
-    if rate > 0 and left / rate < (midnight - after.at).total_seconds():
+    if left <= 0:
+        # Spent already: "lasts the day" (no requests, so no rate) would say the opposite.
+        lines.append(f"budget         {after.budget_used:,} of {budget:,} used, spent")
+    elif rate > 0 and left / rate < (midnight - after.at).total_seconds():
         spent = after.at + timedelta(seconds=left / rate)
         lines.append(
             f"budget         {after.budget_used:,} of {budget:,} used, spent at {spent:%H:%M} UTC"

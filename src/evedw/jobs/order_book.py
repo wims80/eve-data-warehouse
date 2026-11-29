@@ -7,6 +7,7 @@ book at any snapshot time is the last row per order up to that time, unless it i
 """
 
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -182,12 +183,20 @@ def _book_sql(relation: str, at_param: str) -> str:
     )
 
 
-def merge_snapshot(day: date, existing: pa.Table, snapshot: Snapshot) -> pa.Table:
+def merge_snapshot(
+    day: date, existing: pa.Table, snapshot: Snapshot, *, merged: Collection[datetime] = ()
+) -> pa.Table:
     """``existing`` (the day partition, possibly empty) with ``snapshot`` slotted in at its
     time: the rows of its own time and of the next snapshot's are recomputed from the
-    books around it, every other row is kept."""
+    books around it, every other row is kept.
+
+    ``merged`` names the snapshot times merged into the day before. A snapshot whose book
+    equals the one before it has no rows, so only this says it is there: without it a
+    snapshot slotted in before such a one would leave its book as the new one's."""
     at = snapshot.at
-    times = sorted({t for t in existing.column("snapshot_time").to_pylist() if t is not None})
+    times = sorted(
+        {t for t in existing.column("snapshot_time").to_pylist() if t is not None} | set(merged)
+    )
     previous = max((t for t in times if t < at), default=None)
     following = min((t for t in times if t > at), default=None)
     con = duckdb.connect()

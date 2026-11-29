@@ -348,10 +348,12 @@ def test_missing_entities_are_marked_deleted_and_transient_failures_back_off(
     seed_characters(entities, {"character_id": 90000059, "name": "Gone"})
     fake.put("/characters/90000059", {"error": "gone"}, status=404)
     fake.put("/alliances/99000001", {}, status=503)
+    fake.put("/corporations/98000009", [])  # a 200 that is not the documented object
     env.registry.refresh_push(
         [
             RefreshEntry("character", 90000059, priority=CHANGE, next_due_at=TODAY_AT),
             RefreshEntry("alliance", 99000001, priority=CHANGE, next_due_at=TODAY_AT),
+            RefreshEntry("corporation", 98000009, priority=CHANGE, next_due_at=TODAY_AT),
         ]
     )
     result = run(env, job(client, entities, env, populate=False))
@@ -368,6 +370,9 @@ def test_missing_entities_are_marked_deleted_and_transient_failures_back_off(
     assert flaky.failures == 1 and "503" in (flaky.last_error or "")
     assert TODAY_AT < flaky.next_due_at <= TODAY_AT + timedelta(hours=2)
     assert flaky.priority == CHANGE
+    malformed = entries[("corporation", 98000009)]
+    assert malformed.failures == 1 and "non-object" in (malformed.last_error or "")
+    assert TODAY_AT < malformed.next_due_at <= TODAY_AT + timedelta(hours=2)
 
 
 # --- alliance sweep -----------------------------------------------------------------------
@@ -386,6 +391,8 @@ def seed_alliance_world(entities: EntityStore) -> None:
         {"corporation_id": 98000001, "alliance_id": 99000001},  # stays
         {"corporation_id": 98000002, "alliance_id": 99000001},  # left
         {"corporation_id": 98000003},  # joins 99000002
+        # Closed long ago (ESI answers 404): keeps its last alliance, never queued again.
+        {"corporation_id": 98000009, "alliance_id": 99000001, "deleted": True},
     )
 
 

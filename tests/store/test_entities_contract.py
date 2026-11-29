@@ -48,9 +48,12 @@ def test_newer_observation_wins_older_is_ignored(entities: EntityStore) -> None:
     )
     row = entities.lookup("characters", [1]).to_pylist()[0]
     assert row["name"] == "New" and row["source"] == "esi"
-    entities.upsert(
-        "characters", characters({"character_id": 1, "name": "Stale", "observed_at": T0})
+    stale = characters(
+        {"character_id": 1, "name": "Stale", "observed_at": T0},
+        {"character_id": 2, "name": "Fresh", "observed_at": T0},
     )
+    # Only the row actually written is counted, not the one the older observation lost.
+    assert entities.upsert("characters", stale) == 1
     assert entities.lookup("characters", [1]).to_pylist()[0]["name"] == "New"
     # Equal observation time replaces: the later write is the later knowledge.
     entities.upsert(
@@ -60,7 +63,7 @@ def test_newer_observation_wins_older_is_ignored(entities: EntityStore) -> None:
 
 
 def test_duplicate_keys_within_a_batch_keep_the_newest(entities: EntityStore) -> None:
-    entities.upsert(
+    written = entities.upsert(
         "characters",
         characters(
             {"character_id": 1, "name": "A", "observed_at": T0},
@@ -68,7 +71,7 @@ def test_duplicate_keys_within_a_batch_keep_the_newest(entities: EntityStore) ->
             {"character_id": 1, "name": "C", "observed_at": T0},
         ),
     )
-    assert entities.count("characters") == 1
+    assert written == 1 and entities.count("characters") == 1
     assert entities.lookup("characters", [1]).to_pylist()[0]["name"] == "B"
 
 

@@ -41,6 +41,13 @@ def test_budget_spent_before_midnight() -> None:
     assert lines[2] == "budget         290,000 of 300,000 used, spent at 21:17 UTC"
 
 
+def test_a_spent_budget_says_so_when_nothing_is_sent() -> None:
+    # No requests in the window, so no rate: the budget is still spent, not lasting.
+    spent = sample(0, 500, budget_used=300_000)
+    lines = describe(spent, sample(60, 500, budget_used=300_000), budget=300_000)
+    assert lines[2] == "budget         300,000 of 300,000 used, spent"
+
+
 def test_cycle_states() -> None:
     assert describe(sample(0, 0), sample(60, 0), budget=1)[3] == (
         "affiliation    cycle not started"

@@ -4,4 +4,5 @@
 SELECT *
 FROM items
 WHERE source_date BETWEEN $date_from AND $date_to
-ORDER BY source_date, killmail_id, ordinal
+-- Each container before what it holds, in the merged layer's own order.
+ORDER BY source_date, killmail_id, parent_ordinal NULLS FIRST, ordinal

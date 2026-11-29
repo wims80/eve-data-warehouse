@@ -26,7 +26,7 @@ from evedw.domain.datasets import KILLMAILS, ZKILLBOARD_KILLMAILS, Dataset
 from evedw.domain.registry import SourceObject, SourceRevision
 from evedw.domain.schemas import ATTACKERS, ITEMS, partition_name, source_table
 from evedw.domain.schemas import KILLMAILS as KILLMAILS_SCHEMA
-from evedw.jobs.killmail_merge import KillmailMerge
+from evedw.jobs.killmail_merge import MERGE_LOCK, KillmailMerge, add_pending, pending_days
 from evedw.jobs.runner import RunContext
 from evedw.jobs.sync import ImportResult, partition_metadata
 from evedw.sources.archives import tar_json_to_ndjson
@@ -259,12 +259,20 @@ class KillmailImporter:
     def dataset(self) -> Dataset:
         return ZKILLBOARD_KILLMAILS if self._source == "zkillboard" else KILLMAILS
 
+    def before_import(self, ctx: RunContext, obj: SourceObject) -> None:
+        """Recorded before the source partitions change, so a run that stops anywhere after
+        this leaves the merge to the next sync (design §7.1)."""
+        if obj.logical_date is not None:
+            add_pending(ctx.registry, KillmailMerge.affected_days([obj.logical_date]))
+
     def finish(self, ctx: RunContext, days: Collection[date]) -> None:
-        """Merge every day the imported source days can reach."""
-        if not days:
-            return
+        """Merge every day the imported source days can reach, and every day an earlier
+        run imported but did not get to merge."""
         merge = KillmailMerge(self._lake)
-        report = merge.merge(merge.affected(days), cancel=ctx.check_cancelled)
+        wanted = set(merge.affected(days)) | pending_days(ctx.registry)
+        if not wanted:
+            return
+        report = merge.merge(sorted(wanted), cancel=ctx.check_cancelled, registry=ctx.registry)
         log.info(
             "merged %d days: %d killmails, %d from several sources",
             report.days,
@@ -306,17 +314,20 @@ class KillmailImporter:
             revision,
             extra=[("evedw.unknown_keys", json.dumps(unknown, sort_keys=True))],
         )
-        partitions = [
-            self._lake.write_partition(
-                source_table(self._source, table),
-                partition_name(table, obj.logical_date),
-                data,
-                metadata=metadata,
-            )
-            for table, data in (
-                ("attackers", tables["attackers"]),
-                ("items", tables["items"]),
-                ("killmails", tables["killmails"]),
-            )
-        ]
+        # Under the merge lock: a live flush merging a neighbouring day reads all three
+        # source tables, and must not see new attackers beside the old killmails.
+        with MERGE_LOCK:
+            partitions = [
+                self._lake.write_partition(
+                    source_table(self._source, table),
+                    partition_name(table, obj.logical_date),
+                    data,
+                    metadata=metadata,
+                )
+                for table, data in (
+                    ("attackers", tables["attackers"]),
+                    ("items", tables["items"]),
+                    ("killmails", tables["killmails"]),
+                )
+            ]
         return ImportResult(rows=tables["killmails"].num_rows, partitions=partitions)

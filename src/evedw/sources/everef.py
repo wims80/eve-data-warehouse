@@ -257,9 +257,12 @@ def parse_http_date(value: str | None) -> datetime | None:
     from email.utils import parsedate_to_datetime
 
     try:
-        return parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
         return None
+    # HTTP dates are UTC (RFC 9110 §5.6.7); a ``-0000`` zone, "UTC, local zone unknown",
+    # parses naive and is taken as UTC rather than breaking the arithmetic and the store.
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 def user_agent(contact: str | None) -> str:
@@ -731,13 +734,16 @@ class EveRefClient:
         raise DownloadError(f"{url}: giving up after {self._attempts} attempts: {last_error}")
 
     def _pause(self, attempt: int, url: str, exc: Exception) -> None:
-        if attempt + 1 >= self._attempts:
-            return
         delay = self._backoff * (2**attempt) + random.uniform(0, self._backoff)
         retry_after = exc.retry_after if isinstance(exc, _Retryable) else None
         if retry_after is not None:
             # Rate limited: wait at least what the server asks, longer on each attempt.
             delay = max(delay, retry_after, min(retry_after * (2**attempt), MAX_RATE_LIMITED_WAIT))
+        if attempt + 1 >= self._attempts:
+            if retry_after is not None:
+                # No retry follows, but the next request still must not go out early.
+                self.pace.rate_limited(self._clock(), delay)
+            return
         log.warning(
             "retrying %s after %s (attempt %d, sleeping %.1fs)", url, exc, attempt + 1, delay
         )

@@ -22,6 +22,7 @@ from evedw.jobs.catalog import JobCatalog, UnknownJobError
 from evedw.jobs.follower import LiveFollower
 from evedw.jobs.live_flush import LiveFlush
 from evedw.jobs.live_raw import LiveRaw
+from evedw.jobs.recovery import recover_interrupted
 from evedw.jobs.runner import WriterLock
 from evedw.jobs.scheduler import Scheduler, default_jobs
 from evedw.service.routes import datasets, health, jobs, lake, live, query, runs
@@ -51,13 +52,11 @@ def create_app(settings: Settings, *, schedule: bool = True, follow: bool | None
         try:
             if registry.schema_version() == 0:
                 raise NotMigratedError("registry is not migrated; run `evedw migrate` first")
-            orphans = registry.cancel_unfinished_runs(
-                now=datetime.now(UTC), error="interrupted: the service stopped before it finished"
+            recover_interrupted(
+                registry,
+                now=datetime.now(UTC),
+                reason="interrupted: the service stopped before it finished",
             )
-            if orphans:
-                log.warning(
-                    "recorded %d unfinished runs of an earlier process as cancelled", orphans
-                )
             lake_store = open_lake(settings)
             if lake_store.layout_version() < 2:
                 raise NotMigratedError("the lake has an old layout; run `evedw migrate` first")

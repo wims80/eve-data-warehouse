@@ -13,7 +13,10 @@ from datetime import UTC, datetime
 
 _context: ContextVar[dict[str, str] | None] = ContextVar("evedw_log_context", default=None)
 
-CONTEXT_KEYS = ("run_id", "job", "dataset", "object_key")
+CONTEXT_KEYS = ("run_id", "job", "dataset", "object_key", "member", "kind", "entity_id")
+"""Fields the formatter prints, in this order. A field set with ``log_context`` but not
+listed here is dropped from the line: until 2026-11-29 the refresh's ``kind`` and
+``entity_id`` were, so "HTTP 404: marked deleted" never said which entity."""
 
 
 def _current() -> dict[str, str]:

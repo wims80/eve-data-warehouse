@@ -2,6 +2,8 @@
 
 import gzip
 import json
+import threading
+import time
 from collections import Counter
 from datetime import date
 from typing import Any
@@ -14,8 +16,9 @@ from evedw.domain.datasets import KILLMAILS, ZKILLBOARD_KILLMAILS
 from evedw.domain.registry import ObjectStatus, RunStatus, Trigger
 from evedw.jobs.importers import importer_for
 from evedw.jobs.runner import JobRunner
-from evedw.jobs.sync import SyncJob
+from evedw.jobs.sync import SyncError, SyncJob
 from evedw.jobs.verify import verify_dataset, verify_killmail_layers
+from evedw.sources.gate import RequestGate
 from evedw.sources.zkillboard import ZKillboardClient, ZKillboardRefused, load_policy
 from tests.fake_esi import MemoryCache
 from tests.helpers import TODAY, FakeEveRef, SyncEnv, killmail_name, md5
@@ -34,6 +37,8 @@ class FakeR2Z2:
         self.hits: Counter[str] = Counter()
         self.refuse: int | None = None
         """Answer every request with this status, e.g. 429."""
+        self.refuse_downloads: int | None = None
+        """Answer only the day file GETs with this status."""
         self.stale: dict[date, list[dict[str, Any]]] = {}
         """Days whose GETs serve this older copy while HEAD and totals announce the
         current one, as zKillboard's CDN did on 2026-10-12."""
@@ -56,6 +61,8 @@ class FakeR2Z2:
         self.hits[f"{request.method} {path}"] += 1
         if self.refuse is not None:
             return httpx.Response(self.refuse)
+        if self.refuse_downloads is not None and request.method == "GET" and "/raw/" in path:
+            return httpx.Response(self.refuse_downloads)
         if path == "/history/totals.json":
             totals = {d.strftime("%Y%m%d"): len(docs) for d, docs in self.days.items()}
             return self._respond(request, json.dumps(totals).encode())
@@ -279,3 +286,59 @@ def test_an_older_copy_served_three_syncs_running_is_imported_as_provisional(
     assert obj is not None and obj.status is ObjectStatus.IMPORTED and obj.stale_etag is None
     assert env.lake.read("killmails", date_from=DAY, date_to=DAY).num_rows == 4
     client.close()
+
+
+def test_a_request_queued_behind_a_refusal_is_never_sent(env: SyncEnv) -> None:
+    gate = RequestGate()  # the live follower and a sync share the process's gate
+
+    def client() -> ZKillboardClient:
+        return ZKillboardClient(
+            ZKILL_URL,
+            policy_path=env.settings.zkillboard_policy_path,
+            client=httpx.Client(),
+            spacing=0.0,
+            backoff_seconds=0.0,
+            sleep=lambda _: None,
+            gate=gate,
+        )
+
+    first, second = client(), client()
+    queued: list[BaseException] = []
+
+    def ask_second() -> None:
+        try:
+            second._request("GET", f"{ZKILL_URL}/b")  # pyright: ignore[reportPrivateUsage]
+        except BaseException as exc:
+            queued.append(exc)
+
+    waiting = threading.Thread(target=ask_second)
+
+    def refuse(_request: httpx.Request) -> httpx.Response:
+        waiting.start()  # the other request now waits for the gate
+        time.sleep(0.2)
+        return httpx.Response(429)
+
+    env.router.get(f"{ZKILL_URL}/a").mock(side_effect=refuse)
+    other = env.router.get(f"{ZKILL_URL}/b").mock(return_value=httpx.Response(200))
+    with pytest.raises(ZKillboardRefused, match="HTTP 429"):
+        first._request("GET", f"{ZKILL_URL}/a")  # pyright: ignore[reportPrivateUsage]
+    waiting.join(timeout=5)
+    assert not other.called
+    assert len(queued) == 1 and isinstance(queued[0], ZKillboardRefused)
+    first.close()
+    second.close()
+
+
+def test_a_refusal_mid_sync_leaves_the_remaining_days_pending(env: SyncEnv, r2z2: FakeR2Z2) -> None:
+    days = [date(2026, 10, d) for d in (1, 2, 3)]
+    for day in days:
+        r2z2.put(day, fixture_documents()[:2])
+    r2z2.refuse_downloads = 429
+    client = zkill_client(env)
+    with pytest.raises(SyncError, match="1 of 3 objects failed"):
+        sync_zkill(env, client)
+    client.close()
+    downloads = [k for k in r2z2.hits if k.startswith("GET /history/raw/")]
+    assert len(downloads) == 1  # never retried, and nothing sent after it
+    statuses = sorted(o.status.value for o in env.registry.objects(dataset="zkillboard_killmails"))
+    assert statuses == ["new", "new", "new"]  # a refusal is no fault of the day

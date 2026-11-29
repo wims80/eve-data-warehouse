@@ -1,6 +1,7 @@
-from datetime import date
+from datetime import UTC, date, datetime
 
 from evedw.domain.datasets import MARKET_HISTORY
+from evedw.domain.registry import ObjectStatus
 from evedw.jobs.verify import verify_dataset
 from tests.helpers import D1, D2, D3, SyncEnv, market_csv_bz2, publish_three_days
 
@@ -81,4 +82,36 @@ def test_count_gap_from_a_republished_day_is_a_note(env: SyncEnv) -> None:
     assert sorted(i.object_key or "" for i in offline.issues if i.kind == "expected_count") == [
         "2026/market-history-2026-10-02.csv.bz2",
         "2026/market-history-2026-10-03.csv.bz2",
+    ]
+
+
+def test_a_day_gone_changed_or_failed_upstream_is_no_orphan(env: SyncEnv) -> None:
+    publish_three_days(env.fake)
+    env.sync()
+    now = datetime.now(UTC)
+    # D1 drops out of the index (its data stays), D2 awaits re-import, D3 failed one.
+    env.registry.mark_missing(
+        "market_history", {env.obj(D2).object_key, env.obj(D3).object_key}, now=now
+    )
+    env.registry.mark("market_history", env.obj(D2).object_key, ObjectStatus.CHANGED)
+    env.registry.mark("market_history", env.obj(D3).object_key, ObjectStatus.FAILED, error="x")
+    report = verify_dataset(env.settings, env.registry, env.lake, MARKET_HISTORY)
+    assert [(i.kind, i.object_key) for i in report.issues] == [
+        ("failed_object", "2026/market-history-2026-10-03.csv.bz2")
+    ]
+    assert report.objects_checked == 3
+    assert [(n.kind, n.object_key) for n in report.notes] == [
+        ("upstream_gone", "2026/market-history-2026-10-01.csv.bz2")
+    ]
+
+    # Their data is still checked: a lost partition of the gone day is an issue, and a
+    # changed day's count is not compared with upstream totals it is known to differ from.
+    env.partition(D1).unlink()
+    env.fake.totals[MARKET_HISTORY.totals_key(D2)] = 999
+    report = verify_dataset(
+        env.settings, env.registry, env.lake, MARKET_HISTORY, totals=env.fake.totals
+    )
+    assert sorted((i.kind, i.object_key) for i in report.issues) == [
+        ("failed_object", "2026/market-history-2026-10-03.csv.bz2"),
+        ("missing_partition", "2026/market-history-2026-10-01.csv.bz2"),
     ]

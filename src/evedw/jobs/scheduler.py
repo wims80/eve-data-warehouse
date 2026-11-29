@@ -66,6 +66,23 @@ def _json_equal(stored: Any, wanted: Any) -> bool:
     return stored == wanted or str(stored) == str(wanted)
 
 
+RUN_LOG_PAGE = 50
+"""Runs read at a time when looking for an entry's last run."""
+
+
+def _last_matching(registry: Registry, job: ScheduledJob) -> ImportRun | None:
+    """The newest run matching ``job``, however far back. Entries share a job name (the
+    hourly sync and its weekly sweep), so the last sweep can sit behind hundreds of plain
+    syncs; a fixed window forgot it and every restart ran the sweep again."""
+    limit = RUN_LOG_PAGE
+    while True:
+        runs = registry.runs(job=job.name, limit=limit)
+        found = next((r for r in runs if job.matches(r)), None)
+        if found is not None or len(runs) < limit:
+            return found
+        limit *= 4
+
+
 def default_jobs(settings: Settings) -> list[ScheduledJob]:
     jobs = [
         ScheduledJob(
@@ -159,7 +176,7 @@ class Scheduler:
         now = self._now()
         self._registry = registry
         for job in self.jobs:
-            last = next((r for r in registry.runs(job=job.name, limit=50) if job.matches(r)), None)
+            last = _last_matching(registry, job)
             job.last_run = last
             gap = self._gap(job)
             if gap != job.interval:

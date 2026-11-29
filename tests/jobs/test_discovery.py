@@ -246,3 +246,38 @@ def test_adding_a_corporation_with_members_stores_the_members_evekill_lists(
     assert stored == {90000041, 90000042}
     assert entities.lookup("corporations", [98000030]).to_pylist()[0]["name"] == "Corp"
     assert evekill.hits["/corporations/98000030/members"] == 2  # two pages of members
+
+
+def test_a_seeding_walk_stays_in_slices_and_hands_its_highest_id_on(
+    env: SyncEnv, entities: EntityStore, evekill: FakeEveKill
+) -> None:
+    evekill.characters = [person(i) for i in range(90000001, 90000007)]
+    discover(env, entities, full_pages=1)  # nothing stored: this run seeds
+    assert evekill.hits["/characters"] == 1
+    # The refresh stores what was queued; the next run still reads one page, not the rest
+    # of the list from the highest id stored.
+    seed_characters(entities, {"character_id": 90000001}, {"character_id": 90000002})
+    discover(env, entities, full_pages=1)
+    assert evekill.hits["/characters"] == 2
+    assert "after" not in load_state(env.registry)
+
+    discover(env, entities, full_pages=1)
+    state = load_state(env.registry)
+    assert state["full_done_at"] is not None and state["after"] == 90000006
+    assert "seeding" not in state and "seeded_up_to" not in state
+    walked = evekill.hits["/characters"]
+    discover(env, entities, full_pages=1)  # seeded: one page past the highest id
+    assert evekill.hits["/characters"] == walked + 1
+
+
+def test_a_cursor_that_stops_moving_ends_the_walk(
+    env: SyncEnv, entities: EntityStore, evekill: FakeEveKill
+) -> None:
+    seed_characters(entities, {"character_id": 90000010})
+    stuck = httpx.Response(
+        200, json={"data": [], "pagination": {"cursor": 90000010, "hasMore": True}}
+    )
+    evekill.answers = [stuck, stuck, stuck]
+    run = discover(env, entities, full_pages=0)
+    assert run.status is RunStatus.SUCCEEDED
+    assert evekill.hits["/characters"] == 1

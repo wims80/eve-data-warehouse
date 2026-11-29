@@ -21,6 +21,7 @@ from evedw.domain.schemas import (
     source_table,
 )
 from evedw.jobs.order_book import snapshot_counts
+from evedw.jobs.order_sync import SNAPSHOTS_META
 from evedw.jobs.runner import JobOutcome, RunContext
 from evedw.sources.everef import EveRefClient
 from evedw.store.base import Lake, Registry
@@ -104,17 +105,20 @@ def verify_dataset(
     tables = DATASET_TABLES.get(dataset.name, ())
     partitions = {table: {p.partition: p for p in lake.partitions(table)} for table in tables}
     objects = registry.objects(dataset=dataset.name, date_from=date_from, date_to=date_to)
-    imported_dates: set[date] = set()
+    registered_dates: set[date] = set()
     mismatches: list[tuple[SourceObject, SourceRevision, int]] = []
 
     for obj in objects:
-        live = obj.status in (ObjectStatus.IMPORTED, ObjectStatus.PROVISIONAL)
-        if not live or obj.current_revision is None:
-            if obj.status is ObjectStatus.FAILED:
-                report.issues.append(
-                    Issue(dataset.name, obj.object_key, "failed_object", obj.last_error or "")
-                )
+        if obj.status is ObjectStatus.FAILED:
+            report.issues.append(
+                Issue(dataset.name, obj.object_key, "failed_object", obj.last_error or "")
+            )
+        if obj.current_revision is None:
             continue
+        # Gone upstream, changed or failed since: the lake still holds what its current
+        # revision wrote, so that is checked like any other (§12), and it is no orphan.
+        if obj.logical_date is not None:
+            registered_dates.add(obj.logical_date)
         report.objects_checked += 1
         revision = registry.current_revision(dataset.name, obj.object_key)
         if revision is None:
@@ -125,7 +129,6 @@ def verify_dataset(
             )
             continue
         if obj.logical_date is not None:
-            imported_dates.add(obj.logical_date)
             for index, table in enumerate(tables):
                 name = partition_name(table, obj.logical_date)
                 info = partitions[table].get(name)
@@ -192,7 +195,23 @@ def verify_dataset(
                     f"upstream still serves ({revision.observed_count} rows)",
                 )
             )
-        elif totals is not None and obj.logical_date is not None:
+        elif obj.status is ObjectStatus.GONE and dataset.name != MARKET_ORDERS.name:
+            # Its rows stay (design §6); said once here, as the order days say it for theirs.
+            report.notes.append(
+                Issue(
+                    dataset.name,
+                    obj.object_key,
+                    "upstream_gone",
+                    f"{obj.object_key} is no longer listed; its rows stay in the lake",
+                )
+            )
+        elif (
+            obj.status is ObjectStatus.IMPORTED
+            and totals is not None
+            and obj.logical_date is not None
+        ):
+            # Only an imported object's count is upstream's: a changed one is known to
+            # differ, and a gone one has no upstream count any more.
             expected = totals.get(dataset.totals_key(obj.logical_date))
             if expected is not None and expected != revision.observed_count:
                 mismatches.append((obj, revision, expected))
@@ -207,7 +226,7 @@ def verify_dataset(
         for table in tables:
             for name in partitions[table]:
                 day = partition_date(name)
-                if day is None or day not in imported_dates:
+                if day is None or day not in registered_dates:
                     report.issues.append(
                         Issue(dataset.name, None, "orphan_partition", f"{table}/{name}")
                     )
@@ -228,9 +247,9 @@ def _check_order_days(
     by_day: dict[date, dict[datetime, SourceObject]] = {}
     for obj in objects:
         at = snapshot_time(obj.object_key.rpartition("/")[2])
-        # A snapshot gone upstream keeps its rows (design §6), so it still accounts for them.
-        kept = obj.status in (ObjectStatus.IMPORTED, ObjectStatus.PROVISIONAL, ObjectStatus.GONE)
-        if kept and obj.current_revision is not None and obj.logical_date and at is not None:
+        # Whatever its status, a snapshot with a current revision keeps its rows: gone
+        # upstream (design §6), changed and awaiting re-import, or failed since.
+        if obj.current_revision is not None and obj.logical_date and at is not None:
             by_day.setdefault(obj.logical_date, {})[at] = obj
             if obj.status is ObjectStatus.GONE:
                 report.notes.append(
@@ -251,9 +270,24 @@ def _check_order_days(
             )
             continue
         counts = snapshot_counts(rows)
+        info = lake.partition("market_orders", partition)
+        merged: set[str] = set()
+        if info is not None and info.metadata.get(SNAPSHOTS_META):
+            listed: dict[str, int] = json.loads(info.metadata[SNAPSHOTS_META])
+            merged = set(listed)
         for at, obj in sorted(snapshots.items()):
             revision = registry.current_revision(name, obj.object_key)
             expected = None if revision is None else revision.observed_count
+            earlier = max((t for t in counts if t < at), default=None)
+            if (
+                at not in counts
+                and obj.object_key in merged
+                and earlier is not None
+                and counts[earlier] == expected
+            ):
+                # Merged, and its book equals the one before it, so it changed no row
+                # (design §7.4). Not merged at all is still a missing snapshot.
+                continue
             if at not in counts:
                 report.issues.append(
                     Issue(
@@ -360,8 +394,11 @@ def verify_killmail_layers(
             and (date_to is None or r["day"] <= date_to)
         }
 
-    merged = counts("killmails")
+    # Sources first: a live flush or sync between the two reads then only adds to the
+    # merged side. Read the other way round, today's merged day looked short of the live
+    # feed whenever a flush landed in between.
     sources = {s: counts(source_table(s, "killmails")) for s in KILLMAIL_SOURCES}
+    merged = counts("killmails")
     if not merged and not any(sources.values()):
         return report
     report.objects_checked = len(merged)

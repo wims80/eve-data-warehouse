@@ -453,9 +453,15 @@ class MemoryRegistry:
                 )
 
     def refresh_filter(
-        self, kind: str, ids: Collection[int], *, refreshed_before: datetime | None = None
+        self,
+        kind: str,
+        ids: Collection[int],
+        *,
+        refreshed_before: datetime | None = None,
+        now: datetime | None = None,
     ) -> list[int]:
         cutoff = None if refreshed_before is None else _utc(refreshed_before)
+        at = None if now is None else _utc(now)
         wanted: list[int] = []
         with self._lock:
             for entity_id in sorted({int(i) for i in ids}):
@@ -463,6 +469,7 @@ class MemoryRegistry:
                 if entry is None or (
                     cutoff is not None
                     and (entry.last_refreshed_at is None or entry.last_refreshed_at < cutoff)
+                    and not (at is not None and entry.failures > 0 and entry.next_due_at > at)
                 ):
                     wanted.append(entity_id)
         return wanted
@@ -542,13 +549,15 @@ class MemoryEntityStore:
             held = incoming.get(key)
             if held is None or row["observed_at"] > held["observed_at"]:
                 incoming[key] = row
+        written = 0
         with self._lock:
             stored = self._tables[table]
             for key, row in incoming.items():
                 existing = stored.get(key)
                 if existing is None or row["observed_at"] >= existing["observed_at"]:
                     stored[key] = row
-        return data.num_rows
+                    written += 1
+        return written
 
     def lookup(self, table: str, ids: Collection[int]) -> pa.Table:
         schema = _schema(table)

@@ -27,6 +27,14 @@ from evedw.domain.schemas import (
 from evedw.store.base import PartitionInfo
 
 DATA_FILE = "data.parquet"
+
+
+def sql_literal(value: object) -> str:
+    """``value`` as a quoted SQL string. Only for DDL, where DuckDB binds no parameters: a
+    view's path would otherwise break, or change the statement, at the first quote."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 ENTITIES_DIR = "entities"
 """Subdirectory of the lake holding the entity table exports."""
 LAYOUT_FILE = "LAYOUT"
@@ -95,10 +103,15 @@ class ParquetLake:
         final = self.partition_path(table, partition)
         final.parent.mkdir(parents=True, exist_ok=True)
         tmp = final.with_name(DATA_FILE + ".tmp")
-        pq.write_table(cast, tmp, compression="zstd")
-        with tmp.open("rb") as fh:
-            os.fsync(fh.fileno())
-        tmp.replace(final)
+        try:
+            pq.write_table(cast, tmp, compression="zstd")
+            with tmp.open("rb") as fh:
+                os.fsync(fh.fileno())
+            tmp.replace(final)
+        except BaseException:
+            # A half-written file is never promoted; nor is it left for the disk to keep.
+            tmp.unlink(missing_ok=True)
+            raise
         dir_fd = os.open(final.parent, os.O_RDONLY)
         try:
             os.fsync(dir_fd)
@@ -225,7 +238,8 @@ class ParquetLake:
                 continue
             lines.append(
                 f"CREATE OR REPLACE VIEW {table} AS "
-                f"SELECT * FROM read_parquet('{self._glob(table)}', hive_partitioning = false);"
+                f"SELECT * FROM read_parquet({sql_literal(self._glob(table))}, "
+                "hive_partitioning = false);"
             )
         for table in ENTITY_TABLES:
             path = self.lake_dir / ENTITIES_DIR / f"{table}.parquet"
@@ -233,7 +247,8 @@ class ParquetLake:
                 lines.append(f"-- {table}: not exported yet, view skipped")
                 continue
             lines.append(
-                f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_parquet('{path.resolve()}');"
+                f"CREATE OR REPLACE VIEW {table} AS "
+                f"SELECT * FROM read_parquet({sql_literal(path.resolve())});"
             )
         return "\n".join(lines) + "\n"
 

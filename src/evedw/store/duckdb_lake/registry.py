@@ -107,7 +107,7 @@ class DuckDBRegistry:
                         [version, _to_db(datetime.now(UTC))],
                     )
                     self._con.commit()
-                except Exception:
+                except BaseException:  # Ctrl-C too, or the transaction stays open
                     self._con.rollback()
                     raise
                 current = version
@@ -182,7 +182,7 @@ class DuckDBRegistry:
                         )
                         unchanged += 1
                 self._con.commit()
-            except Exception:
+            except BaseException:  # Ctrl-C too, or the transaction stays open
                 self._con.rollback()
                 raise
         return UpsertSummary(new=new, changed=changed, unchanged=unchanged)
@@ -249,6 +249,8 @@ class DuckDBRegistry:
             params.append(dataset)
         if status is not None:
             statuses = [status] if isinstance(status, ObjectStatus) else list(status)
+            if not statuses:
+                return []  # no status wanted, no object; ``IN ()`` is no SQL
             clauses.append("status IN (" + ", ".join("?" for _ in statuses) + ")")
             params.extend(s.value for s in statuses)
         if date_from is not None:
@@ -317,7 +319,7 @@ class DuckDBRegistry:
                     ],
                 )
                 self._con.commit()
-            except Exception:
+            except BaseException:  # Ctrl-C too, or the transaction stays open
                 self._con.rollback()
                 raise
         stored = self._revision_row(revision.dataset, revision.object_key, number)
@@ -377,7 +379,7 @@ class DuckDBRegistry:
                         [revision, ObjectStatus.IMPORTED.value, dataset, object_key],
                     )
                 self._con.commit()
-            except Exception:
+            except BaseException:  # Ctrl-C too, or the transaction stays open
                 self._con.rollback()
                 raise
 
@@ -588,9 +590,15 @@ class DuckDBRegistry:
         with self._lock:
             self._con.register("incoming_refresh", incoming)
             try:
+                # Duplicates within the batch merge as across calls: the lower priority
+                # and, separately, the earlier due time.
+                chosen = _REFRESH_COLUMNS.replace(
+                    "next_due_at",
+                    "min(next_due_at) OVER (PARTITION BY kind, entity_id) AS next_due_at",
+                )
                 self._con.execute(
                     f"INSERT INTO entity_refresh ({_REFRESH_COLUMNS}) "
-                    f"SELECT {_REFRESH_COLUMNS} FROM incoming_refresh "
+                    f"SELECT {chosen} FROM incoming_refresh "
                     "QUALIFY row_number() OVER (PARTITION BY kind, entity_id "
                     "ORDER BY priority, next_due_at) = 1 "
                     "ON CONFLICT (kind, entity_id) DO UPDATE SET "
@@ -614,19 +622,25 @@ class DuckDBRegistry:
         return [self._refresh(r) for r in rows]
 
     def refresh_filter(
-        self, kind: str, ids: Collection[int], *, refreshed_before: datetime | None = None
+        self,
+        kind: str,
+        ids: Collection[int],
+        *,
+        refreshed_before: datetime | None = None,
+        now: datetime | None = None,
     ) -> list[int]:
         wanted = sorted({int(i) for i in ids})
         if not wanted:
             return []
-        stale = (
-            ""
-            if refreshed_before is None
-            else (" OR r.last_refreshed_at IS NULL OR r.last_refreshed_at < ?")
-        )
-        params: list[Any] = [kind] + (
-            [] if refreshed_before is None else [_to_db(refreshed_before)]
-        )
+        params: list[Any] = [kind]
+        stale = ""
+        if refreshed_before is not None:
+            backing_off = ""
+            if now is not None:
+                backing_off = " AND NOT (r.failures > 0 AND r.next_due_at > ?)"
+                params.append(_to_db(now))
+            stale = f" OR ((r.last_refreshed_at IS NULL OR r.last_refreshed_at < ?){backing_off})"
+            params.insert(1, _to_db(refreshed_before))
         with self._lock:
             self._con.register("wanted_ids", pa.table({"id": pa.array(wanted, pa.int64())}))
             try:

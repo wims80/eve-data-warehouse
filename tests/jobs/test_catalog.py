@@ -1,6 +1,6 @@
 """Job catalog: parameter validation and building each job by name."""
 
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -115,5 +115,30 @@ def test_catalog_runs_sync_and_export(env: SyncEnv) -> None:
         with pytest.raises(Exception, match="1 issues \\(missing_partition\\)"):
             catalog.run("verify", {"offline": True}, trigger=Trigger.CLI, lock=env.lock)
         assert env.registry.runs(limit=1)[0].status is RunStatus.FAILED
+    finally:
+        entities.close()
+
+
+def test_a_queued_run_whose_job_cannot_be_built_is_recorded_failed(
+    env: SyncEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entities = open_entity_store(env.settings)
+    try:
+        catalog = JobCatalog(env.settings, env.registry, env.lake, entities)
+
+        def broken(_self: JobCatalog) -> None:
+            raise ValueError("policy file unreadable")
+
+        monkeypatch.setattr(JobCatalog, "_esi", broken)
+        queued = env.registry.queue_run(
+            "entities:refresh", Trigger.MANUAL, {}, now=datetime.now(UTC)
+        )
+        with pytest.raises(ValueError, match="unreadable"):
+            catalog.run(
+                "entities:refresh", {}, trigger=Trigger.MANUAL, lock=env.lock, run_id=queued.run_id
+            )
+        run = env.registry.get_run(queued.run_id)
+        assert run is not None and run.status is RunStatus.FAILED
+        assert run.error == "ValueError: policy file unreadable"
     finally:
         entities.close()

@@ -90,6 +90,27 @@ def test_seed_uses_last_matching_run(registry: Registry) -> None:
     assert [j.label for j in scheduler.due()] == ["sync:killmails sweep", "entities:export"]
 
 
+def test_seed_finds_a_sweep_behind_many_plain_syncs(registry: Registry) -> None:
+    sweep = registry.start_run(
+        "sync:zkillboard_killmails", Trigger.SCHEDULE, {"sweep": True}, now=T0 - timedelta(days=5)
+    )
+    registry.finish_run(sweep.run_id, RunStatus.SUCCEEDED, now=T0 - timedelta(days=5))
+    for hour in range(120):
+        run = registry.start_run(
+            "sync:zkillboard_killmails",
+            Trigger.SCHEDULE,
+            {"sweep": False},
+            now=T0 - timedelta(hours=hour + 1),
+        )
+        registry.finish_run(run.run_id, RunStatus.SUCCEEDED, now=T0 - timedelta(hours=hour + 1))
+    job = ScheduledJob(
+        "sync:zkillboard_killmails", timedelta(days=7), {"sweep": True}, defer_first=True
+    )
+    Scheduler([job], lambda _job: _never(), now=Clock()).seed(registry)
+    assert job.last_run is not None and job.last_run.run_id == sweep.run_id
+    assert job.next_due == T0 + timedelta(days=2)
+
+
 async def _never() -> ImportRun | None:
     raise AssertionError("submit must not be called")
 

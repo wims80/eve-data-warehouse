@@ -313,10 +313,13 @@ class Policy:
 
     # -- budget --------------------------------------------------------------------------
 
+    def used_on(self, day: date) -> int:
+        """Requests charged to the budget on ``day``: ``budget_used`` counts only the day
+        it was last charged, so a new UTC day starts at 0 before any request is sent."""
+        return self.budget_used if self.budget_day == day.isoformat() else 0
+
     def budget_remaining(self, budget: int, today: date) -> int:
-        if self.budget_day != today.isoformat():
-            return budget
-        return max(0, budget - self.budget_used)
+        return max(0, budget - self.used_on(today))
 
     def charge(self, today: date) -> None:
         if self.budget_day != today.isoformat():
@@ -347,8 +350,9 @@ class Policy:
         bucket.remaining = max(0, bucket.remaining - RESERVE_PER_REQUEST)
 
     def pace(self) -> float:
-        """Seconds between requests now; never below the floor."""
-        self.spacing = min(MAX_SPACING, max(self.floor, self.spacing))
+        """Seconds between requests now; never below the floor. The floor wins over
+        ``MAX_SPACING``: a configured spacing above it is still honoured."""
+        self.spacing = max(self.floor, min(MAX_SPACING, self.spacing))
         return self.spacing
 
     def warn(self, now: float, *, rate_limited: bool = False) -> None:
