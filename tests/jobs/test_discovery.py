@@ -13,7 +13,7 @@ from evedw.jobs.discovery import DiscoveryJob, load_state
 from evedw.jobs.focus import FocusJob
 from evedw.jobs.runner import JobRunner
 from evedw.sources.esi import EsiClient
-from evedw.sources.evekill import EveKillClient, EveKillRefused
+from evedw.sources.evekill import EveKillClient, EveKillError, EveKillRefused
 from evedw.store.base import EntityStore
 from tests.fake_esi import FakeClock, FakeEsi
 from tests.helpers import SyncEnv
@@ -167,6 +167,27 @@ def test_a_429_waits_for_retry_after_and_a_403_stops(evekill: FakeEveKill) -> No
     with pytest.raises(EveKillRefused):
         c.characters(after=None)
     assert c.requests == 3  # never retried
+    c.close()
+
+
+def test_5xx_retries_with_backoff_including_cloudflare_530(evekill: FakeEveKill) -> None:
+    evekill.characters = [person(90000001)]
+    evekill.answers = [httpx.Response(530), httpx.Response(502)]
+    slept: list[float] = []
+    c = EveKillClient(
+        EVEKILL_URL,
+        client=httpx.Client(),
+        spacing=0.0,
+        attempts=3,
+        backoff_seconds=2.0,
+        sleep=slept.append,
+    )
+    assert [r["character_id"] for r in c.characters(after=None).rows] == [90000001]
+    assert slept == [2.0, 4.0] and c.requests == 3
+    evekill.answers = [httpx.Response(530)] * 3
+    with pytest.raises(EveKillError, match="giving up after 3 attempts: HTTP 530"):
+        c.characters(after=None)
+    assert c.requests == 6
     c.close()
 
 

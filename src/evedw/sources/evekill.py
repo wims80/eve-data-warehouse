@@ -23,7 +23,6 @@ log = logging.getLogger(__name__)
 
 PAGE = 1000
 """Entries a list page holds at most."""
-RETRY_STATUS = frozenset({500, 502, 503, 504, 520, 521, 522, 523, 524})
 RATE_LIMITED_WAIT = 30.0
 """Least wait after a 429 without a usable ``Retry-After``, doubled per attempt."""
 
@@ -157,7 +156,7 @@ class EveKillClient:
                 log.warning("eve-kill answered HTTP 429 on %s", url)
                 self._pause(attempt, url, last, _retry_after(response))
                 continue
-            if status in RETRY_STATUS:
+            if 500 <= status < 600:
                 last = f"HTTP {status}"
                 self._pause(attempt, url, last, None)
                 continue
